@@ -13597,11 +13597,24 @@ impl Split {
 /// The refresh bucket taken apart ([`REFRESH_SPLIT`]), per frame.
 fn refresh_split_line(frames: f64) {
     let v: [u64; 8] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
+    let u = crate::shadow::take_update_split();
     if v.iter().all(|&n| n == 0) {
         return;
     }
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "host copies' updates per frame, inside (VIREON; all refreshes, threads' sum): asking the write watch {:.2} ms; \
+         walking and copying stale pages {:.2} ms over {:.0} pages ({:.0} write records), {:.1} MB copied; \
+         whole copies of memory not write-watched {:.2} ms, {:.1} MB",
+        ms(u[0]),
+        ms(u[1]),
+        per(u[2]),
+        per(u[6]),
+        per(u[3]) / 1048576.0,
+        ms(u[4]),
+        per(u[5]) / 1048576.0
+    );
     tracing::info!(
         "refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS={}): clean checks {:.2} ms for {:.0} ranges, {:.0} of them clean; \
          updates {:.2} ms (threads' sum) for {:.0} ranges; texture refreshes beside them {:.2} ms (threads' sum) for {:.0}; \

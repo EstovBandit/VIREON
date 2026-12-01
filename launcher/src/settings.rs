@@ -300,6 +300,17 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; resource.rs dynamic_texture_cap",
     },
     Experiment {
+        id: "series_s_passes_off",
+        title: "Series S: leave out its three extra passes",
+        switches: &[("VICTORY_LEAVE_OUT", SERIES_S_LEAVE_OUT)],
+        risk: Risk::Diagnostic,
+        what: "Series S only. Its world binds three compute passes Series X never does (422b8982321f5205, \
+               142dd782c6bed4ac, 1e39de85388c6540), and every Series S run on the RTX 3080 hung the card \
+               within 18 s of the world. Leaves them out (with the two passes left out by default) to test \
+               whether they are the hang. Parts of the picture may be wrong or missing.",
+        source: "VIREON; 2026-12-01 logs, docs/vireon/LOG-2026-12-01-1709.md",
+    },
+    Experiment {
         id: "indirect_audit",
         title: "Audit refused indirect merges",
         switches: &[("VICTORY_INDIRECT_AUDIT", "1")],
@@ -397,6 +408,14 @@ impl Goal {
 /// The memory fixes "Memory boost" turns on: the bottleneck-first set (hitches, copy-back,
 /// waits). Not the ones known to flicker (texture levels on demand) or to cost a frame of
 /// latency (two presents in the air).
+/// The compute passes only the Series S profile binds in the world (first bound at world entry in
+/// all four Series S runs of 2026-12-01; translated, never bound, in the Series X run).
+pub const SERIES_S_PASSES: [&str; 3] = ["422b8982321f5205", "142dd782c6bed4ac", "1e39de85388c6540"];
+
+/// `VICTORY_LEAVE_OUT` for [`SERIES_S_PASSES`]: the runtime's own default list (face relocation,
+/// heat haze; `apps/victory/src/play.rs`) and the three. Setting it replaces the default.
+pub const SERIES_S_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298,422b8982321f5205,142dd782c6bed4ac,1e39de85388c6540";
+
 pub const BOOST: &[&str] = &["sub_pieces", "value_wait_narrow", "pipeline_wait", "cache_refusals"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -452,7 +471,7 @@ impl Default for Settings {
             framegen: 0,
             fg_type: "auto".into(),
             fps: 1000,
-            priority: Priority::AboveNormal,
+            priority: Priority::Normal,
             preload: false,
             preset: Preset::Shipped,
             custom: Vec::new(),
@@ -615,9 +634,19 @@ impl Settings {
         // Under 8 GB of video memory the Series X picture does not fit beside the copies.
         let small_card = hw.vram_mb > 0 && hw.vram_mb < 7 * 1024;
         match (self.goal, small_card) {
-            (Goal::MaxFps, _) | (_, true) => {
+            (_, true) => {
                 self.console = Console::SeriesS;
                 self.s_height = if dlss { "540" } else { "720" }.into();
+                self.dlss = if dlss { "performance" } else { "off" }.into();
+            }
+            // Not Series S on a card that fits Series X: on the RTX 3080 every Series S run of
+            // 2026-12-01 (05:20, 16:51, 17:04, 17:09) hung the card within 18 s of the world, with
+            // or without the high-risk switches, and the one Series X run (04:32) did not in 78 s.
+            // Series S binds three compute passes Series X never does (`SERIES_S_PASSES`). The
+            // lightest Series X picture instead: a 1080p scene, DLSS performance.
+            (Goal::MaxFps, false) => {
+                self.console = Console::SeriesX;
+                self.res = Res::Up1080To1440;
                 self.dlss = if dlss { "performance" } else { "off" }.into();
             }
             (Goal::Balanced, false) => {
@@ -635,7 +664,9 @@ impl Settings {
         self.framegen = if self.framegen_on && dlss { 2 } else { 0 };
         self.fg_type = "auto".into();
         self.fps = 1000;
-        self.priority = Priority::AboveNormal;
+        // Normal, not above: when the card hangs, Windows has to take it back (TDR) and redraw
+        // the desktop; a game process above normal on every core made the PC freeze through it.
+        self.priority = Priority::Normal;
         if self.boost {
             self.preset = Preset::Custom;
             let mut on: Vec<String> = BOOST.iter().map(|s| (*s).to_owned()).collect();
@@ -791,6 +822,13 @@ mod tests {
         s.dlss = "dlaa".into();
         assert!(!s.is_applied(&rtx3080));
 
+        // Max FPS on a card that fits Series X stays on Series X (Series S hung the RTX 3080).
+        let mut s = Settings { goal: Goal::MaxFps, ..Settings::default() };
+        s.apply(&rtx3080);
+        assert_eq!((s.console, s.res, s.dlss.as_str()), (Console::SeriesX, Res::Up1080To1440, "performance"));
+        assert_eq!(s.priority, Priority::Normal);
+        assert!(s.is_applied(&rtx3080));
+
         let mut s = Settings { goal: Goal::MaxFps, ..Settings::default() };
         s.apply(&rig("NVIDIA GeForce GTX 1660", 6, 16));
         assert_eq!((s.console, s.s_height.as_str(), s.dlss.as_str(), s.framegen), (Console::SeriesS, "720", "off", 0));
@@ -803,6 +841,17 @@ mod tests {
         for id in BOOST {
             assert!(EXPERIMENTS.iter().any(|e| e.id == *id), "{id}");
         }
+    }
+
+    #[test]
+    fn the_series_s_leave_out_keeps_the_default_two() {
+        let list: Vec<&str> = SERIES_S_LEAVE_OUT.split(',').collect();
+        assert!(list.starts_with(&["02384a60fda6f2d0", "731a39171b568298"]));
+        assert!(SERIES_S_PASSES.iter().all(|h| list.contains(h)));
+        assert!(list.iter().all(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit())));
+        let e = EXPERIMENTS.iter().find(|e| e.id == "series_s_passes_off").unwrap();
+        assert_eq!(e.risk, Risk::Diagnostic);
+        assert!(!BOOST.contains(&e.id));
     }
 
     #[test]

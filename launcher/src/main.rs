@@ -196,6 +196,8 @@ struct App {
     /// The launcher minimised itself while the game runs.
     minimised: bool,
     start_now: bool,
+    /// The last crashed run's log, and whether it ran the Series S profile (read once).
+    crash_console: Option<(String, bool)>,
 }
 
 impl App {
@@ -227,6 +229,7 @@ impl App {
             log_path: String::new(),
             minimised: false,
             start_now: std::env::args().any(|a| a == "--start"),
+            crash_console: None,
         }
     }
 
@@ -338,13 +341,42 @@ impl App {
         let on = settings::experiments_in(&last.switches);
         let next = settings::bisect_next(&on);
         let (crash, count) = (last.crash.clone(), on.len());
+        // A Series S run: the console first (every Series S run on the RTX 3080 hung, with or
+        // without the high-risk switches; the Series X run did not). Cached per log.
+        let series_s = {
+            if self.crash_console.as_ref().is_none_or(|(log, _)| *log != last.log) {
+                self.crash_console = Some((last.log.clone(), runs::series_s_log(&last.log)));
+            }
+            self.crash_console.as_ref().is_some_and(|(_, s)| *s)
+        };
         let mut retry = false;
         let mut plain = false;
+        let mut to_x = false;
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
                 theme::chip(ui, "LAST RUN CRASHED", C::BAD);
                 ui.label(RichText::new(&crash).strong().color(C::TEXT));
             });
+            if series_s {
+                ui.label(
+                    RichText::new(
+                        "It ran the Series S profile. Every Series S run on an RTX 3080 so far hung the card \
+                         within 18 s of the world, with or without the high-risk switches; the Series X run did \
+                         not. Next: Series X with a 1080p scene and DLSS performance, without the high-risk ones.",
+                    )
+                    .size(12.0)
+                    .color(C::TEXT_SOFT),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "To test Series S itself: ADVANCED, the diagnostic \"Series S: leave out its three extra passes\" ({}).",
+                        settings::SERIES_S_PASSES.join(", ")
+                    ))
+                    .size(11.0)
+                    .color(C::DIM),
+                );
+                to_x = ui.add(theme::accent_button("Switch to Series X")).clicked();
+            }
             let names: Vec<&str> = on.iter().map(|e| e.title).collect();
             ui.label(
                 RichText::new(format!("It had {count} experiment{} on: {}.", if count == 1 { "" } else { "s" }, names.join(", ")))
@@ -366,9 +398,20 @@ impl App {
                 plain = theme::small_button(ui, "No experiments").clicked();
             });
         });
-        if retry || plain {
+        if to_x {
+            self.s.console = Console::SeriesX;
+            self.s.res = Res::Up1080To1440;
+            if self.s.dlss == "dlaa" || self.s.dlss == "quality" || self.s.dlss == "balanced" {
+                self.s.dlss = "performance".into();
+            }
             self.s.preset = Preset::Custom;
-            self.s.custom = if plain { Vec::new() } else { next.iter().map(|id| (*id).to_owned()).collect() };
+            self.s.custom = on.iter().filter(|e| e.risk != settings::Risk::High).map(|e| e.id.to_owned()).collect();
+        }
+        if retry || plain || to_x {
+            if !to_x {
+                self.s.preset = Preset::Custom;
+                self.s.custom = if plain { Vec::new() } else { next.iter().map(|id| (*id).to_owned()).collect() };
+            }
             if let Some(r) = self.runs.last_mut() {
                 // Asked once: the card goes until the next crash.
                 r.crash = format!("{} (bisect step taken)", r.crash);
@@ -535,9 +578,9 @@ impl App {
         egui::Grid::new("picture").num_columns(2).spacing([18.0, 10.0]).min_col_width(130.0).show(ui, |ui| {
             let w = ui.available_width();
             ui.label(RichText::new("Console profile").color(C::DIM));
-            theme::combo(ui, "console", w, match s.console { Console::SeriesX => "Series X (1440p and up)", Console::SeriesS => "Series S (lighter, softer)" }, |ui| {
+            theme::combo(ui, "console", w, match s.console { Console::SeriesX => "Series X (1440p and up)", Console::SeriesS => "Series S (lighter; hung an RTX 3080)" }, |ui| {
                 ui.selectable_value(&mut s.console, Console::SeriesX, "Series X (1440p and up)");
-                ui.selectable_value(&mut s.console, Console::SeriesS, "Series S (lighter, softer)");
+                ui.selectable_value(&mut s.console, Console::SeriesS, "Series S (lighter; hung an RTX 3080)");
             });
             ui.end_row();
             match s.console {

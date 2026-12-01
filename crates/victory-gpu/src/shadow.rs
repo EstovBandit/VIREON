@@ -561,6 +561,22 @@ pub(crate) fn card_stats() -> [u64; 10] {
     out
 }
 
+/// Inside the refreshes of host copies (VIREON), summed over threads since the last frame line:
+/// nanoseconds asking the write watch; nanoseconds walking and copying stale pages
+/// (`Shadow::copy_stale`); pages walked; bytes copied by it; nanoseconds of whole copies of memory
+/// not write-watched; their bytes; page write records walked. Says whether the 45-60 us a range
+/// that the 2026-12-01 logs show goes to asking, to the page walk, or to the bytes.
+static UPDATE_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn note_update_split(i: usize, n: u64) {
+    UPDATE_SPLIT[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Takes [`UPDATE_SPLIT`] for the frame line.
+pub(crate) fn take_update_split() -> [u64; 7] {
+    std::array::from_fn(|i| UPDATE_SPLIT[i].swap(0, Ordering::Relaxed))
+}
+
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
 /// has one piece more); 256 with [`sub_pieces`], one per 4 KiB sub-page.
@@ -7260,7 +7276,10 @@ impl Shadow {
         }
         let span_from = gaps[0].0;
         let span_to = gaps[gaps.len() - 1].1;
-        let Some((now, written)) = crate::watch::writes(span_from, span_to, true) else {
+        let asking = std::time::Instant::now();
+        let asked = crate::watch::writes(span_from, span_to, true);
+        note_update_split(0, asking.elapsed().as_nanos() as u64);
+        let Some((now, written)) = asked else {
             return gaps.iter().map(|&(a, b)| self.update_free(a, b)).sum();
         };
         let guarded = crate::watch::guarded(span_from, span_to) || self.watched.load(Ordering::Relaxed) == GUARDED;
@@ -7288,7 +7307,10 @@ impl Shadow {
     fn update_free(&self, from: usize, to: usize) -> usize {
         let prev = self.watched.load(Ordering::Relaxed);
         if prev != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let asking = std::time::Instant::now();
+            let asked = crate::watch::writes(from, to, true);
+            note_update_split(0, asking.elapsed().as_nanos() as u64);
+            if let Some((now, written)) = asked {
                 // (A range whose blocks rest after a write has no guard now.)
                 let next = if prev == GUARDED || crate::watch::guarded(from, to) { GUARDED } else { 1 };
                 if next != prev {
@@ -7310,9 +7332,10 @@ impl Shadow {
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self.copy(from, to);
+        note_update_split(4, started.elapsed().as_nanos() as u64);
+        note_update_split(5, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -7416,6 +7439,17 @@ impl Shadow {
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
     fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+        let started = std::time::Instant::now();
+        let copied = self.copy_stale_timed(from, to, now, written);
+        note_update_split(1, started.elapsed().as_nanos() as u64);
+        note_update_split(2, (to.div_ceil(PAGE) - from / PAGE) as u64);
+        note_update_split(3, copied as u64);
+        note_update_split(6, written.len() as u64);
+        copied
+    }
+
+    /// [`Shadow::copy_stale`], untimed.
+    fn copy_stale_timed(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
