@@ -19,24 +19,25 @@ Put `vireon.exe` beside `victory.exe`, or anywhere and choose the runtime on the
 
 ## Tabs
 
-- **PLAY**: game folder (your own dump, with `game_scarlett_master.exe`), runtime, data
-  and cache folders, console profile, resolution or Series S scene height, DLSS, frame
-  generation and its type, frame cap, process priority, shader preload.
-- **MEMORY · NEXUS**: presets of existing runtime switches.
-  - *Shipped*: the fork's tested settings.
-  - *Steady*: Shipped plus short pipeline waits.
-  - *NEXUS*: Steady plus one-sided copies in CPU-mapped VRAM and texture levels on demand.
-  - *Custom*: pick experiments one by one.
+- **PLAY**: the one screen most players need.
+  - **Game folder**: your own dump, with `game_scarlett_master.exe`.
+  - **This PC**: the detected graphics card, video memory, RAM and threads, and a
+    **Recommended settings** button. "Why these settings" explains each choice.
+  - **Goal**: *Max FPS* (Series S profile, lowest scene size), *Balanced* (Series X at
+    1440p with DLSS Balanced) or *Best picture* (DLSS Quality).
+  - **Memory boost (NEXUS)**: the memory fixes that target the biggest bottleneck. These
+    are: copy back only the changed 4 KiB, narrow memory-value waits, short pipeline
+    waits, and refused shaders remembered. Also on low-RAM PCs: staging freed sooner. Also
+    on 16 GB cards: write-combined copies in CPU-mapped VRAM.
+  - **Frame generation**: 2x, on RTX cards.
 
-  Each experiment shows its risk, its switch and the source that explains it. Further
-  `VICTORY_NAME=value` lines win over the preset. The exact command line is shown at the
-  bottom.
-- **RUNS & COMPARE**: every run's numbers, read from its play log when the game closes:
+  The first start applies the recommendation by itself.
+- **RESULTS**: every run's numbers, read from its play log when the game closes:
   average fps, median and p99 frame time, hitches over 50 ms per minute, and whether
   the frame was CPU-bound (preparing submissions) or GPU-bound. Pick A and B to see the
-  change. You can add older play logs by hand. The first 30 s of each run (loading) are
-  left out by default.
-- **GUIDE**: how to find your fastest safe settings.
+  change. You can add older play logs by hand.
+- **ADVANCED**: every setting and every experiment one by one, the presets, further
+  `VICTORY_NAME=value` lines and the exact command line.
 
 `vireon --play` starts the game with the saved settings without opening the window. The
 *Desktop shortcut* button makes two shortcuts: "VIREON" and "VIREON Play".

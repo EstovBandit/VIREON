@@ -12,6 +12,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod hardware;
 mod runs;
 mod settings;
 mod theme;
@@ -246,12 +247,12 @@ fn pick_file(_: &str, _: &[&str]) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Play,
-    Memory,
-    Runs,
-    Guide,
+    Results,
+    Advanced,
 }
 
 struct App {
+    hw: hardware::Hardware,
     s: Settings,
     saved: Settings,
     runs: Vec<Run>,
@@ -265,16 +266,22 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
-        let s: Settings = load("launcher.json");
+        let hw = hardware::detect();
+        let first_run = !own_dir().join("launcher.json").is_file();
+        let mut s: Settings = load("launcher.json");
+        if first_run {
+            // The first start begins from what suits this PC.
+            s.apply(&hw);
+        }
         let runs: Vec<Run> = load("runs.json");
-        // `--tab=memory|runs|guide` opens on that tab (for screenshots and shortcuts).
+        // `--tab=results|advanced` opens on that tab (for screenshots and shortcuts).
         let tab = match std::env::args().find_map(|a| a.strip_prefix("--tab=").map(str::to_owned)).as_deref() {
-            Some("memory") => Tab::Memory,
-            Some("runs") => Tab::Runs,
-            Some("guide") => Tab::Guide,
+            Some("results") => Tab::Results,
+            Some("advanced") => Tab::Advanced,
             _ => Tab::Play,
         };
         App {
+            hw,
             saved: s.clone(),
             s,
             runs,
@@ -324,12 +331,135 @@ impl App {
         theme::accent_rule(ui);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            for (tab, name) in [(Tab::Play, "PLAY"), (Tab::Memory, "MEMORY  ·  NEXUS"), (Tab::Runs, "RUNS & COMPARE"), (Tab::Guide, "GUIDE")] {
+            for (tab, name) in [(Tab::Play, "PLAY"), (Tab::Results, "RESULTS"), (Tab::Advanced, "ADVANCED")] {
                 if theme::tab(ui, name, self.tab == tab).clicked() {
                     self.tab = tab;
                 }
             }
         });
+    }
+
+    /// The one screen most players need: the game, this PC, a goal, two switches, PLAY.
+    fn simple_tab(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "GAME");
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 100.0).max(160.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.s.game_dir)
+                        .hint_text("the folder with game_scarlett_master.exe (your own dump)")
+                        .desired_width(w),
+                );
+                if theme::small_button(ui, "Change…").clicked()
+                    && let Some(p) = pick_folder()
+                {
+                    self.s.game_dir = p;
+                }
+            });
+            let game_ok = self.s.game_exe().is_file();
+            let runtime = find_runtime(&self.s);
+            ui.horizontal_wrapped(|ui| {
+                theme::chip(ui, if game_ok { "GAME FOUND" } else { "NO GAME YET" }, if game_ok { C::GOOD } else { C::WARN });
+                match &runtime {
+                    Some(p) => {
+                        theme::chip(ui, "VICTORY.EXE FOUND", C::GOOD).on_hover_text(p.to_string_lossy());
+                    }
+                    None => {
+                        theme::chip(ui, "VICTORY.EXE MISSING", C::WARN)
+                            .on_hover_text("Put victory.exe beside VIREON or in the game folder, or choose it in ADVANCED.");
+                    }
+                }
+            });
+        });
+        ui.add_space(8.0);
+        theme::section(ui, "THIS PC");
+        let hw = self.hw.clone();
+        let applied = self.s.is_applied(&hw);
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(hw.summary()).color(C::TEXT));
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add(theme::accent_button("Recommended settings"))
+                    .on_hover_text("Picks the scene size, DLSS, frame generation and memory fixes for this PC and goal")
+                    .clicked()
+                {
+                    self.s.boost = true;
+                    self.s.apply(&hw);
+                    self.say("Recommended settings for this PC applied.", true);
+                }
+                if applied {
+                    theme::chip(ui, "IN USE", C::GOOD);
+                } else {
+                    theme::chip(ui, "CHANGED IN ADVANCED", C::WARN);
+                }
+            });
+            egui::CollapsingHeader::new(RichText::new("Why these settings").size(12.0).color(C::DIM)).show(ui, |ui| {
+                for r in Settings::reasons(&hw) {
+                    ui.label(RichText::new(format!("•  {r}")).size(12.0).color(C::TEXT_SOFT));
+                }
+            });
+        });
+        ui.add_space(8.0);
+        theme::section(ui, "GOAL");
+        ui.horizontal_wrapped(|ui| {
+            for g in settings::Goal::ALL {
+                if theme::preset_card(ui, g.label(), g.blurb(), self.s.goal == g).clicked() {
+                    self.s.goal = g;
+                    self.s.apply(&hw);
+                }
+            }
+        });
+        ui.add_space(8.0);
+        theme::card(ui, |ui| {
+            let boost = ui.checkbox(
+                &mut self.s.boost,
+                RichText::new("Memory boost (NEXUS)").strong().color(C::TEXT),
+            );
+            ui.label(
+                RichText::new(
+                    "Fixes for the CPU-GPU memory bottleneck: copy back only the changed 4 KiB, wait only for the \
+                     GPU work that matters, shorter shader waits, refused shaders remembered. New in VIREON and \
+                     not yet run in the game; if the picture breaks, turn it off.",
+                )
+                .size(12.0)
+                .color(C::TEXT_SOFT),
+            );
+            ui.add_space(6.0);
+            let fg_ok = hw.dlss();
+            let fg = ui.add_enabled(
+                fg_ok,
+                egui::Checkbox::new(&mut self.s.framegen_on, RichText::new("Frame generation (2x)").strong().color(C::TEXT)),
+            );
+            ui.label(
+                RichText::new(if !fg_ok {
+                    "Needs an NVIDIA RTX card (DLSS)."
+                } else if hw.dlss_framegen() {
+                    "DLSS frame generation. Doubles shown frames, not real ones; adds latency."
+                } else {
+                    "FSR 3 frame generation on this card. Doubles shown frames, not real ones; adds latency."
+                })
+                .size(12.0)
+                .color(C::TEXT_SOFT),
+            );
+            if boost.changed() || fg.changed() {
+                self.s.apply(&hw);
+            }
+        });
+        ui.add_space(6.0);
+        let fixes = self.s.experiments_on().len();
+        ui.label(
+            RichText::new(format!(
+                "Starts as: {}  ·  {} memory fix{}",
+                self.s.summary(),
+                fixes,
+                if fixes == 1 { "" } else { "es" }
+            ))
+            .size(12.0)
+            .color(C::DIM),
+        );
     }
 
     fn path_row(ui: &mut egui::Ui, w: f32, label: &str, value: &mut String, hint: &str, file: Option<(&str, &[&str])>) {
@@ -728,7 +858,7 @@ impl App {
                 match start(&self.s, self.status.clone(), Some(ctx.clone())) {
                     Ok(pid) => {
                         save("launcher.json", &self.s);
-                        self.say(format!("Started (pid {pid}). Its numbers appear on RUNS when the game closes."), true);
+                        self.say(format!("Started (pid {pid}). Its numbers appear on RESULTS when the game closes."), true);
                     }
                     Err(e) => self.say(e, false),
                 }
@@ -764,7 +894,7 @@ impl eframe::App for App {
                 let n = new.len();
                 self.runs.extend(new);
                 save("runs.json", &self.runs);
-                self.tab = Tab::Runs;
+                self.tab = Tab::Results;
                 self.say(format!("{n} run{} added to the history.", if n == 1 { "" } else { "s" }), true);
             } else if let Some(e) = st.error.take() {
                 drop(st);
@@ -780,10 +910,21 @@ impl eframe::App for App {
             egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
                 ui.add_space(4.0);
                 match self.tab {
-                    Tab::Play => self.play_tab(ui),
-                    Tab::Memory => self.memory_tab(ui),
-                    Tab::Runs => self.runs_tab(ui),
-                    Tab::Guide => Self::guide_tab(ui),
+                    Tab::Play => self.simple_tab(ui),
+                    Tab::Results => {
+                        self.runs_tab(ui);
+                        ui.add_space(10.0);
+                        egui::CollapsingHeader::new(RichText::new("How to compare settings fairly").color(C::DIM))
+                            .show(ui, Self::guide_tab);
+                    }
+                    Tab::Advanced => {
+                        theme::note(ui, "Everything here is set for you by the PLAY tab. Change it only to try something; \
+                            PLAY's Recommended settings puts it back.", C::DIM);
+                        ui.add_space(4.0);
+                        self.play_tab(ui);
+                        ui.add_space(8.0);
+                        self.memory_tab(ui);
+                    }
                 }
                 ui.add_space(12.0);
             });

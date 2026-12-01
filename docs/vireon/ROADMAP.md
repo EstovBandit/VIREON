@@ -61,7 +61,7 @@ the game yet.
 
 | Idea | Status |
 |---|---|
-| Fetch only what changed (4 KiB, not 64 KiB) | **Library only** (`vireon_nexus::subpiece`, tested). Not wired: needs the GPU compare shader changed and checked on a GPU (Phase 1) |
+| Fetch only what changed (4 KiB, not 64 KiB) | **In the runtime**: `VICTORY_SUB_PIECES=1` (NEXUS-A). Sub-page compare shaders `CARD_COMPARE_SUB`/`CARD_COMPARE_BATCH_SUB` and the relay fetch in `host.rs`. The shaders are checked on WARP against `vireon_nexus::subpiece::sub_hashes` by the NEXUS workflow; not yet run in the game. The log line "sub-page compares ... MB a frame ... not fetched" shows the saving |
 | Owed bytes / land only what is read / dead-transfer elimination | **Library only** (`vireon_nexus::ledger`, tested against a reference memory). Not wired: needs the read watch first (Phase 0, 2) |
 | Read classes with hysteresis, protection in runs | **Library only** (`ledger::ReadStats`, `Ledger::protection`) |
 | Wait only for the GPU work that matters | **In the runtime** for memory-value waits: `VICTORY_VALUE_WAIT_NARROW=1` (`host.rs` `late_met`) |

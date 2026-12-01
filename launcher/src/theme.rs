@@ -171,6 +171,14 @@ pub fn wide_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(egui::Button::new(RichText::new(text).size(13.5)).min_size(vec2(110.0, 40.0)))
 }
 
+pub fn accent_button(text: &str) -> egui::Button<'_> {
+    egui::Button::new(RichText::new(text).size(14.0).strong().color(C::TEXT))
+        .fill(Color32::from_rgb(0x1A, 0x2B, 0x38))
+        .stroke(Stroke::new(1.0_f32, C::CYAN))
+        .corner_radius(CornerRadius::same(6))
+        .min_size(vec2(200.0, 34.0))
+}
+
 pub fn play_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).size(18.0).strong().color(Color32::from_rgb(0x05, 0x10, 0x16)))
         .fill(C::CYAN)

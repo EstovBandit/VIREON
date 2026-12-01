@@ -129,6 +129,16 @@ pub struct Experiment {
 
 pub const EXPERIMENTS: &[Experiment] = &[
     Experiment {
+        id: "sub_pieces",
+        title: "NEXUS-A: copy back only what changed",
+        switches: &[("VICTORY_SUB_PIECES", "1")],
+        risk: Risk::Medium,
+        what: "The GPU's change check works in 4 KiB sub-pages instead of 64 KiB pieces, and only the changed \
+               sub-pages cross the bus back to the CPU. The fork measured 98 MB fetched a frame to put 16 MB; \
+               this goes after the difference. New in VIREON: checked on WARP, not yet in the game.",
+        source: "VIREON NEXUS-A; audit 3.6 U6 (host.rs CARD_COMPARE_SUB)",
+    },
+    Experiment {
         id: "pipeline_wait",
         title: "Short pipeline waits",
         switches: &[("VICTORY_PIPELINE_WAIT_MS", "50")],
@@ -258,14 +268,49 @@ impl Preset {
         match self {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
-            Preset::Nexus => &["pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "windows_bar", "wc_bar", "levels_on_demand"],
+            Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "windows_bar", "wc_bar", "levels_on_demand"],
         }
     }
 }
 
+/// What the simple screen aims for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Goal {
+    MaxFps,
+    Balanced,
+    Picture,
+}
+
+impl Goal {
+    pub const ALL: [Goal; 3] = [Goal::MaxFps, Goal::Balanced, Goal::Picture];
+    pub fn label(self) -> &'static str {
+        match self {
+            Goal::MaxFps => "Max FPS",
+            Goal::Balanced => "Balanced",
+            Goal::Picture => "Best picture",
+        }
+    }
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Goal::MaxFps => "Series S profile, lowest scene size. The most real frames.",
+            Goal::Balanced => "Series X at 1440p with DLSS Balanced. The tested middle.",
+            Goal::Picture => "Series X at 1440p, DLSS Quality. Sharper, slower.",
+        }
+    }
+}
+
+/// The memory fixes "Memory boost" turns on: the bottleneck-first set (hitches, copy-back,
+/// waits). Not the ones known to flicker (texture levels on demand) or to cost a frame of
+/// latency (two presents in the air).
+pub const BOOST: &[&str] = &["sub_pieces", "value_wait_narrow", "pipeline_wait", "cache_refusals"];
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// The simple screen's choices; [`Settings::apply`] turns them into the rest.
+    pub goal: Goal,
+    pub boost: bool,
+    pub framegen_on: bool,
     pub game_dir: String,
     /// `victory.exe`; empty: beside the launcher, else in the game folder.
     pub runtime: String,
@@ -298,6 +343,9 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            goal: Goal::Balanced,
+            boost: true,
+            framegen_on: false,
             game_dir: String::new(),
             runtime: String::new(),
             home: String::new(),
@@ -441,6 +489,89 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// The detailed settings for the simple choices on this hardware.
+    pub fn apply(&mut self, hw: &crate::hardware::Hardware) {
+        let dlss = hw.dlss();
+        // Under 8 GB of video memory the Series X picture does not fit beside the copies.
+        let small_card = hw.vram_mb > 0 && hw.vram_mb < 7 * 1024;
+        match (self.goal, small_card) {
+            (Goal::MaxFps, _) | (_, true) => {
+                self.console = Console::SeriesS;
+                self.s_height = if dlss { "540" } else { "720" }.into();
+                self.dlss = if dlss { "performance" } else { "off" }.into();
+            }
+            (Goal::Balanced, false) => {
+                self.console = Console::SeriesX;
+                self.res = if dlss { Res::Native1440 } else { Res::Up1080To1440 };
+                self.dlss = if dlss { "balanced" } else { "off" }.into();
+            }
+            (Goal::Picture, false) => {
+                self.console = Console::SeriesX;
+                self.res = Res::Native1440;
+                self.dlss = if dlss { "quality" } else { "off" }.into();
+            }
+        }
+        // Frame generation needs DLSS upscaling on, on either kind (DLSS FG on RTX 40+, FSR 3 2x).
+        self.framegen = if self.framegen_on && dlss { 2 } else { 0 };
+        self.fg_type = "auto".into();
+        self.fps = 1000;
+        self.priority = Priority::AboveNormal;
+        if self.boost {
+            self.preset = Preset::Custom;
+            let mut on: Vec<String> = BOOST.iter().map(|s| (*s).to_owned()).collect();
+            if hw.ram_mb > 0 && hw.ram_mb < 31 * 1024 {
+                on.push("staging_idle".into());
+            }
+            if hw.vram_mb >= 15 * 1024 {
+                on.push("wc_bar".into());
+            }
+            self.custom = on;
+        } else {
+            self.preset = Preset::Shipped;
+            self.custom.clear();
+        }
+    }
+
+    /// Whether the detailed settings are what [`Settings::apply`] makes of the simple ones.
+    pub fn is_applied(&self, hw: &crate::hardware::Hardware) -> bool {
+        let mut probe = self.clone();
+        probe.apply(hw);
+        probe == *self
+    }
+
+    /// Why the recommended settings are what they are, on this hardware.
+    pub fn reasons(hw: &crate::hardware::Hardware) -> Vec<String> {
+        let mut r = Vec::new();
+        let gb = |mb: u64| mb as f64 / 1024.0;
+        match hw.rtx() {
+            Some(s) if s >= 40 => r.push(format!("RTX {s}: DLSS upscaling and DLSS frame generation.")),
+            Some(s) => r.push(format!("RTX {s}: DLSS upscaling; frame generation is FSR 3 at 2x (DLSS FG needs RTX 40+).")),
+            None if hw.vendor == crate::hardware::Vendor::Nvidia => r.push("No RTX: no DLSS, so no frame generation either.".into()),
+            None => r.push("Not an NVIDIA RTX card: no DLSS, so no frame generation; this fork is tuned for NVIDIA.".into()),
+        }
+        if hw.vram_mb > 0 {
+            let v = gb(hw.vram_mb);
+            r.push(if hw.vram_mb >= 15 * 1024 {
+                format!("{v:.0} GB video memory: copies the CPU only writes go to CPU-mapped VRAM (needs Resizable BAR).")
+            } else if hw.vram_mb >= 7 * 1024 {
+                format!("{v:.0} GB video memory: copies stay partly in PC memory, so copy-back is your bottleneck; NEXUS-A matters most here.")
+            } else {
+                format!("{v:.0} GB video memory: Series S profile, whatever the goal.")
+            });
+        }
+        if hw.ram_mb > 0 {
+            r.push(if hw.ram_mb < 31 * 1024 {
+                format!("{:.0} GB RAM, under the 32 GB the fork asks for: texture staging is freed sooner.", gb(hw.ram_mb))
+            } else {
+                format!("{:.0} GB RAM: enough.", gb(hw.ram_mb))
+            });
+        }
+        r.push("Frame rate uncapped and frame generation off: judge real frames first, then add frame generation.".into());
+        r
+    }
+}
+
 /// `victory-settings.txt` with the launcher's menu keys put in: every earlier line of those
 /// keys is dropped (the last line of a key wins at a start, so leaving them would also work,
 /// but the file would grow every start) and the new ones appended. Other lines stay as they
@@ -520,6 +651,42 @@ mod tests {
         assert!(a.contains("--series-s"));
         assert!(a.contains("--framegen 2 --fg-type fsr --fps 60"));
         assert!(a.ends_with("--set VICTORY_WC_BAR=1"));
+    }
+
+    fn rig(name: &str, vram_gb: u64, ram_gb: u64) -> crate::hardware::Hardware {
+        crate::hardware::Hardware {
+            gpu: name.into(),
+            vendor: crate::hardware::Vendor::Nvidia,
+            vram_mb: vram_gb << 10,
+            ram_mb: ram_gb << 10,
+            threads: 16,
+        }
+    }
+
+    #[test]
+    fn recommendations_follow_the_card() {
+        let rtx3080 = rig("NVIDIA GeForce RTX 3080", 10, 32);
+        let mut s = Settings { goal: Goal::Balanced, framegen_on: true, ..Settings::default() };
+        s.apply(&rtx3080);
+        assert_eq!((s.console, s.res, s.dlss.as_str(), s.framegen), (Console::SeriesX, Res::Native1440, "balanced", 2));
+        assert_eq!(s.preset, Preset::Custom);
+        assert!(s.custom.contains(&"sub_pieces".to_owned()) && !s.custom.contains(&"wc_bar".to_owned()));
+        assert!(s.is_applied(&rtx3080));
+        s.dlss = "dlaa".into();
+        assert!(!s.is_applied(&rtx3080));
+
+        let mut s = Settings { goal: Goal::MaxFps, ..Settings::default() };
+        s.apply(&rig("NVIDIA GeForce GTX 1660", 6, 16));
+        assert_eq!((s.console, s.s_height.as_str(), s.dlss.as_str(), s.framegen), (Console::SeriesS, "720", "off", 0));
+        assert!(s.custom.contains(&"staging_idle".to_owned()));
+
+        let mut s = Settings { goal: Goal::Picture, boost: false, ..Settings::default() };
+        s.apply(&rig("NVIDIA GeForce RTX 5080", 16, 64));
+        assert_eq!((s.dlss.as_str(), s.preset), ("quality", Preset::Shipped));
+        assert!(s.experiments_on().is_empty());
+        for id in BOOST {
+            assert!(EXPERIMENTS.iter().any(|e| e.id == *id), "{id}");
+        }
     }
 
     #[test]
