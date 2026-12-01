@@ -1257,9 +1257,11 @@ void main() {
         let (hs, hb, _, _) = run(&mut warp, 0);
         assert_eq!(hs, reference(&content), "the sub-page hashes differ from the CPU reference");
         assert_eq!(hs, hb, "the batched pass hashes differently");
-        // Nothing written: mode 1 flags nothing.
+        // Nothing written: mode 1 flags nothing (bit 0 and the mask clear; bits
+        // 1-15 hold the fold of the hashes, as the 31-bit fold of `CARD_COMPARE`).
+        let flags = |ds: &[u32]| ds.iter().map(|d| d & 0xFFFF_0001).collect::<Vec<u32>>();
         let (_, _, ds, db) = run(&mut warp, 1);
-        assert_eq!(ds, vec![0; PIECES as usize]);
+        assert_eq!(flags(&ds), vec![0; PIECES as usize], "differs: {ds:#x?}");
         assert_eq!(ds, db);
         // Bytes written in piece 1's sub-page 3 and piece 2's sub-pages 0 and 15.
         let (b1, _) = bounds(1);
@@ -1276,7 +1278,7 @@ void main() {
         assert_eq!(ds, db, "the batched pass flags differently");
         // Mode 2 stored the new hashes: the CPU reference of the new bytes.
         let (hs, hb, ds, _) = run(&mut warp, 1);
-        assert_eq!(ds, vec![0; PIECES as usize]);
+        assert_eq!(flags(&ds), vec![0; PIECES as usize], "differs: {ds:#x?}");
         assert_eq!(hs, reference(&content));
         assert_eq!(hs, hb);
     }
