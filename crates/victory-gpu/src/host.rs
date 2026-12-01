@@ -4859,6 +4859,11 @@ struct Deferred {
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
+    /// The host copies this list's copies and resolves write, each with the
+    /// subresources `crate::texture::GpuWritten::record` gave: told to the
+    /// host copy once more when the list is submitted, after its own uploads
+    /// are decided ([`HostList::note_gpu_written`]).
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -4962,6 +4967,7 @@ impl Deferred {
         self.copies.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
+        self.copied_into.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
@@ -10805,6 +10811,9 @@ impl Host {
             if let Some(plan) = list.prepare_prelude(uploads, this_submission) {
                 pending_preludes.push((run_idx, PreludeJob { list: *list, plan }));
             }
+            // Its copies run in its body, after its prelude's uploads: the
+            // next list's uploads leave out what they write.
+            list.submit_gpu_written();
         }
         let recorded = record_preludes(&pending_preludes);
         let mut recorded_iter = pending_preludes.into_iter().zip(recorded).peekable();
@@ -10863,10 +10872,13 @@ impl Host {
         }
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
+        let card_lap = std::time::Instant::now();
         let picked = crate::picked::declare(runs);
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
+        CARD_PHASE[0].fetch_add(card_lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let card_lap = std::time::Instant::now();
         let declared = batch.take_declared();
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
@@ -10876,6 +10888,8 @@ impl Host {
         } else {
             (self.card_before(&declared, &picked, flown), None)
         };
+        CARD_PHASE[1].fetch_add(card_lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let card_lap = std::time::Instant::now();
         // (Before anything writes the copies again.)
         snapped(&mut snapping);
         // `VICTORY_SEND_BESIDE=1` copies `Shadow::data` asynchronously in `card_take`;
@@ -10896,6 +10910,7 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        CARD_PHASE[2].fetch_add(card_lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         split.part(4);
         if publish {
             // Its fence value now, under the lock: what is sent later, by
@@ -13267,6 +13282,40 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
     }
 
+    /// A copy or resolve this list records writes host subresource `sub`
+    /// (`None`: every one) of title texture `resource`. Its host copy learns
+    /// it at once, for the uploads asked for from here on
+    /// (`crate::texture::upload_from`), and once more when this list is
+    /// submitted, for the uploads of the lists submitted after it
+    /// (`crate::texture::PreludeUpload::finish_refresh`). The list holds the
+    /// host copy until it is reset. From lobomfz/VIctory-xmem.
+    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, sub: Option<u32>) {
+        if !crate::texture::keep_gpu_written() {
+            return;
+        }
+        let Some(copy) = crate::resource::made_copy(resource) else {
+            return;
+        };
+        let written = copy.gpu_written.record(sub);
+        if written == 0 {
+            return;
+        }
+        let mut deferred = self.deferred();
+        match deferred.copied_into.last_mut() {
+            // (A bake copies level after level into one texture.)
+            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
+            _ => deferred.copied_into.push((copy, written)),
+        }
+    }
+
+    /// The list is submitted, its uploads decided: what its copies and
+    /// resolves write is the host's for every list submitted after it.
+    fn submit_gpu_written(&self) {
+        for (copy, written) in &self.deferred().copied_into {
+            copy.gpu_written.submit(*written);
+        }
+    }
+
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
@@ -13312,7 +13361,7 @@ impl HostList {
         batch.refresh_textures();
         waiting
             .into_iter()
-            .filter_map(|upload| upload.finish_refresh().map(|first| (upload, first)))
+            .filter_map(|mut upload| upload.finish_refresh().map(|first| (upload, first)))
             .collect()
     }
 
@@ -13703,11 +13752,19 @@ impl Split {
 fn refresh_split_line(frames: f64) {
     let v: [u64; 9] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
     let u = crate::shadow::take_update_split();
+    let c: [u64; 3] = std::array::from_fn(|i| CARD_PHASE[i].swap(0, Ordering::Relaxed));
     if v.iter().all(|&n| n == 0) {
         return;
     }
     let ms = |ns: u64| ns as f64 / 1e6 / frames;
     let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "copies in the card's memory per frame, the submitting thread, taken apart (VIREON): {:.2} ms declaring the views \
+         shaders pick, {:.2} ms planning the compare and the sends, {:.2} ms snapshots joined, placed copies and the rest",
+        ms(c[0]),
+        ms(c[1]),
+        ms(c[2])
+    );
     tracing::info!(
         "host copies' updates per frame, inside (VIREON; all refreshes, threads' sum): asking the write watch {:.2} ms; \
          walking and copying stale pages {:.2} ms over {:.0} pages ({:.0} write records), {:.1} MB copied; \
@@ -14031,6 +14088,14 @@ fn exact_runs() -> Option<usize> {
 /// many; nanoseconds of texture refreshes run beside them (summed over
 /// threads) and how many; and the wall time of the parallel passes, which is
 /// what the submitting thread waits for while the threads run.
+/// The submitting thread's "copies in the card's memory", taken apart
+/// (VIREON), nanoseconds since the frame line: the views shaders pick
+/// declared; the compare and the sends planned (`card_before` or
+/// `card_take`); the snapshots joined, the placed copies' references and the
+/// rest. The 2026-12-01 logs had 6-10 ms a frame there with nothing to say
+/// which.
+static CARD_PHASE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// Last: the longest single update of each parallel pass, summed over the
 /// passes (VIREON): the part of the wait one thread spent alone on one
 /// refresh, which ordering cannot shorten and only splitting it would.

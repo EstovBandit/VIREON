@@ -196,18 +196,19 @@ pub const EXPERIMENTS: &[Experiment] = &[
         risk: Risk::High,
         what: "Streamed textures take card memory only for the mip levels the title holds (3 GB less VRAM at \
                one point). Breaks textures today: in the 2026-12-01 log 1,041 uploads left a held level without \
-               memory and 298 were recorded again; 200 more 6 s before the 05:20 run's GPU hang; foliage \
-               flickered in 2026-11-28 runs. Off until tile initialization follows submission order.",
+               memory and 298 were recorded again; foliage flickered in 2026-11-28 runs. (Not the cause of the \
+               2026-12-01 GPU hangs: those were NEXUS-A's; the 04:32 run had this on for 78 s of play.)",
         source: "audit 5.1; tiles.rs",
     },
     Experiment {
         id: "two_frames",
         title: "Two presents in the air",
         switches: &[("VICTORY_SUBMIT_FRAMES", "2")],
-        risk: Risk::High,
+        risk: Risk::Medium,
         what: "Lets the next frame's submissions start while the last present is still queued. Can hide \
-               preparing time behind the card; adds a frame of latency and memory in flight. On in the \
-               2026-12-01 05:20 run that ended in a GPU hang.",
+               preparing time behind the card (the logs have the card idle half of each frame, waiting for \
+               the CPU); adds a frame of latency and memory in flight. Blamed for the 2026-12-01 GPU hangs \
+               at first; those were NEXUS-A's. Not yet run without it.",
         source: "audit 4.2 (queue/behind.rs)",
     },
     Experiment {
@@ -265,11 +266,11 @@ pub const EXPERIMENTS: &[Experiment] = &[
         id: "resident_later",
         title: "Make memory resident without waiting",
         switches: &[("VICTORY_RESIDENT_LATER", "1")],
-        risk: Risk::High,
+        risk: Risk::Medium,
         what: "New card memory is paged in by the system in the background (EnqueueMakeResident); the GPU queue \
                waits on Windows' fence for it. Tried 2026-12-01 05:20: it added 888 ms of CPU waits and 609 GPU \
-               queue waits, and the run ended in a GPU hang (0x887A0006). A missed paging signal leaves the \
-               GPU waiting forever: a top suspect.",
+               queue waits. Cleared of the GPU hangs: the 16:51 report showed every paging signal arrived, and \
+               the hangs were NEXUS-A's.",
         source: "host.rs (VICTORY_RESIDENT_LATER)",
     },
     Experiment {
@@ -309,6 +310,26 @@ pub const EXPERIMENTS: &[Experiment] = &[
         what: "Puts back the accounting that counted free texture-block memory as other card memory and \
                refused nearly every new texture (59,900 in 5 s in the 2026-12-01 log). Only to compare.",
         source: "VIREON; resource.rs dynamic_texture_cap",
+    },
+    Experiment {
+        id: "hang_exit",
+        title: "Close the game if it stops for 2 minutes",
+        switches: &[("VICTORY_HANG_EXIT_S", "120")],
+        risk: Risk::Low,
+        what: "The runtime turns the game's own 30 s watchdog off (a long shader build can stall frames and \
+               come back), so a run that really hangs stood frozen. With this, once no frame has begun for \
+               120 s the process ends and frees the PC; the log says so. Not before the first frame.",
+        source: "VIREON hang watch, after lobomfz/VIctory-xmem VICTORY_HANG_WATCH_S",
+    },
+    Experiment {
+        id: "keep_gpu_written_off",
+        title: "Rollback: whole-texture rule for GPU-written textures",
+        switches: &[("VICTORY_KEEP_GPU_WRITTEN", "0")],
+        risk: Risk::Diagnostic,
+        what: "Puts back the old rule: a texture the GPU copied into is never uploaded again, every level of it. \
+               The new one (from lobomfz/VIctory-xmem) keeps only the levels the GPU wrote and still uploads the \
+               title's other levels, which the old rule left blank. Only to compare.",
+        source: "VIREON texture.rs GpuWritten",
     },
     Experiment {
         id: "crash_trace",
@@ -420,7 +441,7 @@ impl Goal {
 /// latency (two presents in the air).
 /// What "boost" turns on. Not NEXUS-A (`sub_pieces`) until a run with its fix holds: its first
 /// version hung the card in every run of 2026-12-01.
-pub const BOOST: &[&str] = &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub"];
+pub const BOOST: &[&str] = &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub", "hang_exit"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -857,12 +878,12 @@ mod tests {
         let on = experiments_in(&crashed);
         assert_eq!(on.len(), 6);
         let next = bisect_next(&on);
-        assert!(!next.contains(&"two_frames") && !next.contains(&"resident_later") && !next.contains(&"sub_pieces"));
-        assert_eq!(next.len(), 3);
+        assert!(!next.contains(&"sub_pieces"));
+        assert_eq!(next.len(), 5);
         // No high-risk left: half of the rest, the least risky kept.
         let second: Vec<&'static Experiment> = EXPERIMENTS.iter().filter(|e| next.contains(&e.id)).collect();
         let third = bisect_next(&second);
-        assert_eq!(third.len(), 1);
+        assert_eq!(third.len(), 2);
         assert!(third.iter().all(|id| EXPERIMENTS.iter().any(|e| e.id == *id && e.risk == Risk::Low)));
     }
 

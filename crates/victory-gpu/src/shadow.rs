@@ -7704,11 +7704,29 @@ impl Shadow {
         let upcheck = crate::host::upcheck::on();
         let (mut send_total, mut send_unchanged, mut send_bytes, mut send_runs) = (0u64, 0u64, 0u64, 0u64);
         let mut all_runs: Vec<(usize, usize)> = Vec::new();
+        // VIREON: title memory is read 64 KiB at a time, not a page: each
+        // read is a call through the runtime's views and a fault-guarded
+        // copy, and a refresh of a copy in the card's memory made one for
+        // every 4 KiB (the 2026-12-01 logs: 45-60 us a refresh, about 1 GB/s
+        // a thread). The compare below goes over the same bytes either way.
+        // A whole send (nothing to compare against) reads straight into the
+        // CPU's side, once, instead of through the buffer page by page.
+        const CHUNK: usize = 64 << 10;
+        if whole && !upcheck {
+            let n = to - from;
+            // SAFETY: inside the mapping of the copy's CPU side, as below.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(from - start), n) };
+            // (Pages that are not there read as zeros.)
+            crate::host::copy_mapped(held.as_mut_ptr(), from as *const u8, n, false);
+            send_bytes += n as u64;
+            send_runs += (to.div_ceil(PAGE) - from / PAGE) as u64;
+            send_total += n as u64;
+        }
         TITLE.with_borrow_mut(|title| {
-            title.resize(PAGE, 0);
-            let mut at = from;
+            title.resize(CHUNK, 0);
+            let mut at = if whole && !upcheck { to } else { from };
             while at < to {
-                let n = (PAGE - at % PAGE).min(to - at);
+                let n = (CHUNK - at % CHUNK).min(to - at);
                 let title = &mut title[..n];
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), at as *const u8, n, false);

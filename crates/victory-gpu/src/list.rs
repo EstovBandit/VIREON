@@ -1569,6 +1569,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
             crate::texture::host_written(dst);
+            list.note_gpu_written(dst, None);
             crate::texture::host_write_listed(list, dst);
             if same {
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1618,6 +1619,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     continue;
                 }
                 crate::texture::host_written(twin);
+                list.note_gpu_written(twin, None);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
                 // SAFETY: an open list; live textures laid out alike.
@@ -1821,6 +1823,9 @@ extern "system" fn copy_texture_region(
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
         crate::texture::host_written(dst.resource);
+        // By level ([`crate::texture::GpuWritten`]); every level where the
+        // host's index is not known.
+        list.note_gpu_written(dst.resource, crate::resource::host_target(dst.resource, dst.footprint.offset as u32).map(|(_, sub)| sub));
         #[cfg(feature = "diagnostics")]
         laps.lap(3);
         crate::texture::host_write_listed(list, dst.resource);
@@ -1899,6 +1904,7 @@ extern "system" fn copy_texture_region(
                 continue;
             };
             crate::texture::host_written(twin);
+            list.note_gpu_written(twin, Some(host_sub));
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
@@ -2056,6 +2062,7 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
+        list.note_gpu_written(dst, crate::resource::host_target(dst, dst_sub).map(|(_, sub)| sub));
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

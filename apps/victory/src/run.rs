@@ -798,6 +798,7 @@ pub fn run(
         eprintln!("VIctory: VICTORY_CAPTURE is set, but this build has no diagnostics feature: nothing is captured");
     }
     quiet_title_watchdog(image.base(), image.info().size_of_image as usize);
+    hang_watch();
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -1029,6 +1030,65 @@ fn quiet_title_watchdog(base: usize, size: usize) {
 
 #[cfg(not(windows))]
 fn quiet_title_watchdog(_: usize, _: usize) {}
+
+/// With the title's own watchdog quiet ([`quiet_title_watchdog`]), a run
+/// whose frames stop stands for good: the window frozen, the process holding
+/// its memory, with nothing in the log of where it stopped. From
+/// lobomfz/VIctory-xmem (`VICTORY_HANG_WATCH_S`, 10 by default; 0: off): once
+/// no frame has begun for that many seconds, and again at twice as many,
+/// every thread's stack goes to the error output. VIREON:
+/// `VICTORY_HANG_EXIT_S` (off unless set) then ends the process once no frame
+/// has begun for that long, so a run that will not come back closes instead
+/// of standing frozen (a long shader build or stream-in comes back within
+/// seconds; set it well above them, 120 say).
+#[cfg(windows)]
+fn hang_watch() {
+    let seconds = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default);
+    let after = seconds("VICTORY_HANG_WATCH_S", 10);
+    let exit = seconds("VICTORY_HANG_EXIT_S", 0);
+    if after == 0 && exit == 0 {
+        return;
+    }
+    let _ = std::thread::Builder::new().name("victory-hang-watch".into()).spawn(move || {
+        let (mut last, mut since, mut dumps) = (0u64, std::time::Instant::now(), 0u32);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let frame = victory_hle::frames_begun();
+            if frame != last {
+                (last, since, dumps) = (frame, std::time::Instant::now(), 0);
+                continue;
+            }
+            // (Not before the first frame: the start loads and builds for minutes.)
+            if frame == 0 {
+                continue;
+            }
+            let stood = since.elapsed().as_secs();
+            if after != 0 && ((dumps == 0 && stood >= after) || (dumps == 1 && stood >= 2 * after)) {
+                dumps += 1;
+                #[cfg(feature = "diagnostics")]
+                {
+                    eprintln!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}); every thread's stack:");
+                    victory_loader::dump_stacks();
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                eprintln!(
+                    "VIctory: hang watch: no frame begun for {stood} s (frame {frame}); the diagnostics build (./build.sh --diag) prints every thread's stack here"
+                );
+            }
+            if exit != 0 && stood >= exit {
+                eprintln!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}): the process ends (VICTORY_HANG_EXIT_S={exit})");
+                victory_loader::log_crash(&format!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}); ended (VICTORY_HANG_EXIT_S)"));
+                // SAFETY: ends our own process.
+                unsafe {
+                    windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0xDEAD);
+                }
+            }
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn hang_watch() {}
 
 /// Debugging aid: `VICTORY_POKE=<rva>:<byte>,...` (hex) writes the byte at
 /// each title+rva twice a second. A title that ends itself when its main
