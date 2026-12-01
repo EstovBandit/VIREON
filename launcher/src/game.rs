@@ -277,6 +277,7 @@ pub fn start(
         stats: None,
         note: String::new(),
         csv: csv.to_string_lossy().into_owned(),
+        crash: String::new(),
     };
     let skip = s.skip_seconds;
     {
@@ -305,7 +306,11 @@ pub fn start(
             if let Some(st) = crate::read_csv_stats(&run.csv, &run.log, skip) {
                 run.stats = Some(st);
             }
+            if let Ok(bytes) = std::fs::read(&run.log) {
+                run.crash = crate::runs::crash_of(&String::from_utf8_lossy(&bytes)).unwrap_or_default();
+            }
             run.note = match (&code, &run.stats) {
+                _ if !run.crash.is_empty() => run.crash.clone(),
                 (Ok(Some(0)), Some(_)) => String::new(),
                 (Ok(Some(0)), None) => "no frame lines (too short, or all inside the skipped start)".into(),
                 (Ok(Some(c)), _) => format!("exit code {c:#x}"),

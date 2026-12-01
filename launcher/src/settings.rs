@@ -185,8 +185,8 @@ pub const EXPERIMENTS: &[Experiment] = &[
         risk: Risk::High,
         what: "Streamed textures take card memory only for the mip levels the title holds (3 GB less VRAM at \
                one point). Breaks textures today: in the 2026-12-01 log 1,041 uploads left a held level without \
-               memory and 298 were recorded again; foliage flickered in 2026-11-28 runs. Off until tile \
-               initialization follows submission order.",
+               memory and 298 were recorded again; 200 more 6 s before the 05:20 run's GPU hang; foliage \
+               flickered in 2026-11-28 runs. Off until tile initialization follows submission order.",
         source: "audit 5.1; tiles.rs",
     },
     Experiment {
@@ -195,7 +195,8 @@ pub const EXPERIMENTS: &[Experiment] = &[
         switches: &[("VICTORY_SUBMIT_FRAMES", "2")],
         risk: Risk::High,
         what: "Lets the next frame's submissions start while the last present is still queued. Can hide \
-               preparing time behind the card; adds a frame of latency and memory in flight.",
+               preparing time behind the card; adds a frame of latency and memory in flight. On in the \
+               2026-12-01 05:20 run that ended in a GPU hang.",
         source: "audit 4.2 (queue/behind.rs)",
     },
     Experiment {
@@ -241,9 +242,11 @@ pub const EXPERIMENTS: &[Experiment] = &[
         id: "resident_later",
         title: "Make memory resident without waiting",
         switches: &[("VICTORY_RESIDENT_LATER", "1")],
-        risk: Risk::Medium,
-        what: "New card memory is paged in by the system in the background (EnqueueMakeResident); only what \
-               uses it waits. The 2026-12-01 log counted 14,000 waiting residency calls, 10.65 s in all.",
+        risk: Risk::High,
+        what: "New card memory is paged in by the system in the background (EnqueueMakeResident); the GPU queue \
+               waits on Windows' fence for it. Tried 2026-12-01 05:20: it added 888 ms of CPU waits and 609 GPU \
+               queue waits, and the run ended in a GPU hang (0x887A0006). A missed paging signal leaves the \
+               GPU waiting forever: a top suspect.",
         source: "host.rs (VICTORY_RESIDENT_LATER)",
     },
     Experiment {
@@ -559,6 +562,30 @@ impl Settings {
     }
 }
 
+/// The experiments whose switches all appear in a run's `NAME=VALUE` list.
+pub fn experiments_in(switches: &[String]) -> Vec<&'static Experiment> {
+    EXPERIMENTS
+        .iter()
+        .filter(|e| e.switches.iter().all(|(k, v)| switches.iter().any(|s| s == &format!("{k}={v}"))))
+        .collect()
+}
+
+/// After a crash with `crashed` on: the next set to try. First every high-risk one goes; then,
+/// with none left, the later half of the rest (they are listed least risky first).
+pub fn bisect_next(crashed: &[&'static Experiment]) -> Vec<&'static str> {
+    let high = crashed.iter().any(|e| e.risk == Risk::High);
+    let mut keep: Vec<&'static Experiment> = crashed.iter().copied().filter(|e| e.risk != Risk::High).collect();
+    if !high {
+        keep.sort_by_key(|e| match e.risk {
+            Risk::Low | Risk::Diagnostic => 0,
+            Risk::Medium => 1,
+            Risk::High => 2,
+        });
+        keep.truncate(keep.len() / 2);
+    }
+    keep.iter().map(|e| e.id).collect()
+}
+
 impl Settings {
     /// The detailed settings for the simple choices on this hardware.
     pub fn apply(&mut self, hw: &crate::hardware::Hardware) {
@@ -754,6 +781,24 @@ mod tests {
         for id in BOOST {
             assert!(EXPERIMENTS.iter().any(|e| e.id == *id), "{id}");
         }
+    }
+
+    #[test]
+    fn a_crash_bisects_high_risk_first_then_halves() {
+        let crashed: Vec<String> = ["VICTORY_SUBMIT_FRAMES=2", "VICTORY_RESIDENT_LATER=1", "VICTORY_SUB_PIECES=1", "VICTORY_PIPELINE_WAIT_MS=50", "VICTORY_SETTLE_UNLOCKED=1", "VICTORY_CACHE_REFUSALS=1", "VICTORY_X=1"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let on = experiments_in(&crashed);
+        assert_eq!(on.len(), 6);
+        let next = bisect_next(&on);
+        assert!(!next.contains(&"two_frames") && !next.contains(&"resident_later"));
+        assert_eq!(next.len(), 4);
+        // No high-risk left: half of the rest, the least risky kept.
+        let second: Vec<&'static Experiment> = EXPERIMENTS.iter().filter(|e| next.contains(&e.id)).collect();
+        let third = bisect_next(&second);
+        assert_eq!(third.len(), 2);
+        assert!(third.iter().all(|id| EXPERIMENTS.iter().any(|e| e.id == *id && e.risk == Risk::Low)));
     }
 
     #[test]

@@ -326,8 +326,59 @@ impl App {
         });
     }
 
+    /// After a run that ended in a GPU crash: what it had on, and the next set to try.
+    fn crash_card(&mut self, ui: &mut egui::Ui) {
+        let Some(last) = self.runs.last() else { return };
+        if last.crash.is_empty() || last.crash.ends_with("(bisect step taken)") {
+            return;
+        }
+        let on = settings::experiments_in(&last.switches);
+        let next = settings::bisect_next(&on);
+        let (crash, count) = (last.crash.clone(), on.len());
+        let mut retry = false;
+        let mut plain = false;
+        theme::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                theme::chip(ui, "LAST RUN CRASHED", C::BAD);
+                ui.label(RichText::new(&crash).strong().color(C::TEXT));
+            });
+            let names: Vec<&str> = on.iter().map(|e| e.title).collect();
+            ui.label(
+                RichText::new(format!("It had {count} experiment{} on: {}.", if count == 1 { "" } else { "s" }, names.join(", ")))
+                    .size(12.0)
+                    .color(C::TEXT_SOFT),
+            );
+            let high: Vec<&str> = on.iter().filter(|e| e.risk == settings::Risk::High).map(|e| e.title).collect();
+            ui.label(
+                RichText::new(if high.is_empty() {
+                    format!("Next: the {} least risky of them, to find which one it was.", next.len())
+                } else {
+                    format!("Next: everything but the high-risk ones ({}), the likeliest cause.", high.join(", "))
+                })
+                .size(12.0)
+                .color(C::TEXT_SOFT),
+            );
+            ui.horizontal(|ui| {
+                retry = ui.add(theme::accent_button("Try the next set")).clicked();
+                plain = theme::small_button(ui, "No experiments").clicked();
+            });
+        });
+        if retry || plain {
+            self.s.preset = Preset::Custom;
+            self.s.custom = if plain { Vec::new() } else { next.iter().map(|id| (*id).to_owned()).collect() };
+            if let Some(r) = self.runs.last_mut() {
+                // Asked once: the card goes until the next crash.
+                r.crash = format!("{} (bisect step taken)", r.crash);
+            }
+            save("runs.json", &self.runs);
+            self.say("Set for the next run: press PLAY.", true);
+        }
+        ui.add_space(8.0);
+    }
+
     /// The one screen most players need: the game, this PC, a goal, two switches, PLAY.
     fn simple_tab(&mut self, ui: &mut egui::Ui) {
+        self.crash_card(ui);
         theme::section(ui, "GAME");
         theme::card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -680,6 +731,7 @@ impl App {
                             stats: Some(stats),
                             note: String::new(),
                             csv: String::new(),
+                            crash: String::new(),
                         });
                         save("runs.json", &self.runs);
                         self.say("Log added.", true);

@@ -72,6 +72,22 @@ pub struct Run {
     /// The per-frame CSV the runtime wrote (`VICTORY_BENCH_CSV`), if any.
     #[serde(default)]
     pub csv: String,
+    /// The log says the GPU device was lost (a GPU crash), with what Windows called it.
+    #[serde(default)]
+    pub crash: String,
+}
+
+/// What a play log says of a lost GPU device: `None` if it says nothing of one.
+pub fn crash_of(log: &str) -> Option<String> {
+    let line = log.lines().find(|l| l.contains("device was lost") || l.contains("device removed:") || l.contains("host GPU device removed"))?;
+    let code = ["0x887A0005", "0x887A0006", "0x887A0007", "0x887A0020"].into_iter().find(|c| line.to_ascii_uppercase().contains(&c.to_ascii_uppercase()[2..]));
+    Some(match code {
+        Some("0x887A0006") => "GPU hang (device hung, 0x887A0006)".into(),
+        Some("0x887A0005") => "GPU crash (device removed, 0x887A0005)".into(),
+        Some("0x887A0007") => "GPU reset (0x887A0007)".into(),
+        Some("0x887A0020") => "GPU driver error (0x887A0020)".into(),
+        _ => "GPU device lost".into(),
+    })
 }
 
 /// Seconds since 1970 of a leading `YYYY-MM-DDTHH:MM:SS(.fff)Z` stamp.
@@ -324,6 +340,13 @@ mod tests {
         assert!((st.avg_fps - 300.0 / (299.0 * 0.033 + 0.12)).abs() < 1e-6);
         // Leaving out the first 5 s keeps only later gameplay frames.
         assert!(analyse_csv(&csv, 5.0, None).unwrap().frames < 300);
+    }
+
+    #[test]
+    fn a_lost_device_is_named() {
+        let log = "x\n2026-12-01T05:26:51Z ERROR victory_gpu::host: relay: the device was lost before fence value 8865 was reached; device removed: The GPU will not respond (0x887A0006); y\n";
+        assert_eq!(crash_of(log).as_deref(), Some("GPU hang (device hung, 0x887A0006)"));
+        assert_eq!(crash_of("all fine\n"), None);
     }
 
     #[test]

@@ -79,6 +79,9 @@ the game yet.
 | Canonical reserved-buffer backing of all memory | Rejected: tile mappings into title-memory heaps remove the device (`inplace.rs`) |
 | A/B testing loop | **Built**: launcher RUNS & COMPARE |
 
+**2026-12-01 05:20 log (the GPU hang):** see [LOG-2026-12-01-0520.md](LOG-2026-12-01-0520.md):
+crash suspects, the per-frame cost table and the strategies ranked by expected payoff.
+
 **2026-12-01 log:** see [LOG-2026-12-01.md](LOG-2026-12-01.md). It covers the missing
 textures (a texture cap accounting bug, fixed), hair (an optimizer fold, fixed), the BAR
 switches (no effect on Windows 10), and a frame that is CPU-bound with the card busy
