@@ -1,0 +1,29 @@
+[package]
+name = "vireon-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "GPL-3.0-or-later"
+publish = false
+description = "VIREON: a desktop launcher for the VIctory runtime, with memory experiments and run-to-run benchmarking"
+
+# A workspace of its own: the launcher's GUI dependencies stay out of the
+# runtime's Cargo.lock and its CI gates.
+[workspace]
+
+[[bin]]
+name = "vireon"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+
+[target.'cfg(windows)'.dependencies]
+rfd = "0.15.3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
-# Fixtures are standalone crates built on demand by integration tests.
-exclude = ["tests/fixtures"]
+# Fixtures are standalone crates built on demand by integration tests; the VIREON
+# launcher (launcher/) is a workspace of its own, so its GUI crates stay out of Cargo.lock.
+exclude = ["tests/fixtures", "launcher"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,0 +1,845 @@
+//! VIREON: a desktop launcher for the VIctory runtime (`victory.exe play`).
+//!
+//! It chooses the same things the F1 menu and the command line do, turns the runtime's
+//! existing memory and pacing experiments on in named sets, and keeps the numbers of every
+//! run (read from the runtime's own play log) so that two settings can be compared on the
+//! same machine, scene and driver. It contains no game files and changes no game files: the
+//! only file outside its own folder it writes is the F1 menu's `victory-settings.txt`, the
+//! keys the menu itself would write, and only with "Launcher overrides F1 menu" on.
+//!
+//! `vireon --play` starts the title with the saved settings without opening the window
+//! (what the desktop shortcut "VIREON Play" does).
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod runs;
+mod settings;
+mod theme;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use eframe::egui::{self, RichText};
+
+use runs::{Run, Stats};
+use settings::{Console, EXPERIMENTS, Preset, Priority, Res, Settings};
+use theme::C;
+
+const PLAY_LOG_PREFIX: &str = "victory-nvidia-play-";
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Where the launcher keeps its own files.
+fn own_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("vireon")
+}
+
+fn load<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    std::fs::read_to_string(own_dir().join(name)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+fn save<T: serde::Serialize>(name: &str, value: &T) {
+    let dir = own_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(text) = serde_json::to_string_pretty(value) {
+        let tmp = dir.join(format!("{name}.tmp"));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(tmp, dir.join(name));
+        }
+    }
+}
+
+/// The runtime's home (`VICTORY_HOME`, else `%LOCALAPPDATA%\victory`), as `victory play` finds it.
+fn victory_home(s: &Settings) -> Option<PathBuf> {
+    if !s.home.trim().is_empty() {
+        return Some(PathBuf::from(s.home.trim()));
+    }
+    if let Some(h) = std::env::var_os("VICTORY_HOME") {
+        return Some(PathBuf::from(h));
+    }
+    std::env::var_os("LOCALAPPDATA").map(|b| PathBuf::from(b).join("victory"))
+}
+
+/// `victory.exe`: the one chosen, else beside the launcher, else in the game folder.
+fn find_runtime(s: &Settings) -> Option<PathBuf> {
+    let chosen = s.runtime.trim();
+    if !chosen.is_empty() {
+        return Path::new(chosen).is_file().then(|| PathBuf::from(chosen));
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("victory.exe")));
+    let in_game = (!s.game_dir.trim().is_empty()).then(|| Path::new(s.game_dir.trim()).join("victory.exe"));
+    [beside, in_game].into_iter().flatten().find(|p| p.is_file())
+}
+
+/// The newest play log written since `since` (seconds since 1970).
+fn newest_log(home: &Path, since: u64) -> Option<PathBuf> {
+    let logs = home.join("logs");
+    std::fs::read_dir(logs)
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(PLAY_LOG_PREFIX))
+        .filter_map(|e| {
+            let at = e.metadata().ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_secs();
+            (at + 5 >= since).then(|| (at, e.path()))
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, p)| p)
+}
+
+fn read_stats(log: &Path, skip: u32) -> Option<Stats> {
+    let bytes = std::fs::read(log).ok()?;
+    runs::analyse(&String::from_utf8_lossy(&bytes), f64::from(skip))
+}
+
+/// `YYYY-MM-DD HH:MM` UTC.
+fn when(secs: u64) -> String {
+    let (days, rest) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", rest / 3600, rest % 3600 / 60)
+}
+
+#[derive(Default)]
+struct Status {
+    running: Option<(u32, u64)>,
+    finished: Vec<Run>,
+    error: Option<String>,
+}
+
+/// Writes the menu keys, starts `victory.exe`, and on its exit reads the log into a [`Run`].
+fn start(s: &Settings, status: Arc<Mutex<Status>>, repaint: Option<egui::Context>) -> Result<u32, String> {
+    let runtime = find_runtime(s).ok_or("victory.exe not found")?;
+    let problems = s.problems(Some(&runtime));
+    if let Some(p) = problems.first() {
+        return Err(p.clone());
+    }
+    let home = victory_home(s);
+    if s.override_menu
+        && let Some(home) = &home
+    {
+        let file = home.join("victory-settings.txt");
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let _ = std::fs::create_dir_all(home);
+        std::fs::write(&file, settings::merge_menu(&text, &s.menu_keys()))
+            .map_err(|e| format!("writing {}: {e}", file.display()))?;
+    }
+    let mut cmd = std::process::Command::new(&runtime);
+    cmd.args(s.args()).current_dir(s.game_dir.trim());
+    if !s.home.trim().is_empty() {
+        cmd.env("VICTORY_HOME", s.home.trim());
+    }
+    if !s.cache_dir.trim().is_empty() {
+        cmd.env("VICTORY_CACHE_DIR", s.cache_dir.trim());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(s.priority.creation_flag() | CREATE_NEW_CONSOLE);
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("starting {}: {e}", runtime.display()))?;
+    let pid = child.id();
+    let started = now();
+    status.lock().unwrap_or_else(|e| e.into_inner()).running = Some((pid, started));
+    let mut run = Run {
+        started,
+        label: s.run_label.trim().to_owned(),
+        preset: s.preset.label().to_owned(),
+        summary: s.summary(),
+        switches: s.switches().into_iter().map(|(k, v)| format!("{k}={v}")).collect(),
+        framegen: (2..=6).contains(&s.framegen),
+        log: String::new(),
+        stats: None,
+        note: String::new(),
+    };
+    let skip = s.skip_seconds;
+    std::thread::Builder::new()
+        .name("vireon-watch".into())
+        .spawn(move || {
+            let code = child.wait().ok().and_then(|c| c.code());
+            if let Some(log) = home.as_deref().and_then(|h| newest_log(h, started)) {
+                run.stats = read_stats(&log, skip);
+                run.log = log.to_string_lossy().into_owned();
+            }
+            run.note = match (code, &run.stats) {
+                (Some(0), Some(_)) => String::new(),
+                (Some(0), None) => "no frame lines (too short, or all inside the skipped start)".into(),
+                (Some(c), _) => format!("exit code {c:#x}"),
+                (None, _) => "ended without an exit code".into(),
+            };
+            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+            st.running = None;
+            st.finished.push(run);
+            drop(st);
+            if let Some(ctx) = repaint {
+                ctx.request_repaint();
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(pid)
+}
+
+#[cfg(windows)]
+fn make_shortcuts() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = exe.parent().unwrap_or(Path::new("."));
+    let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$d=[Environment]::GetFolderPath('Desktop'); $w=New-Object -ComObject WScript.Shell; \
+         foreach($n in @(@('VIREON',''),@('VIREON Play','--play'))){{ $s=$w.CreateShortcut((Join-Path $d ($n[0]+'.lnk'))); \
+         $s.TargetPath='{exe}'; $s.Arguments=$n[1]; $s.WorkingDirectory='{dir}'; $s.Save() }}",
+        exe = q(&exe),
+        dir = q(dir)
+    );
+    let ok = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|e| e.to_string())?
+        .success();
+    if ok { Ok(()) } else { Err("PowerShell could not write the shortcuts".into()) }
+}
+
+#[cfg(not(windows))]
+fn make_shortcuts() -> Result<(), String> {
+    Err("desktop shortcuts are made on Windows".into())
+}
+
+fn open_folder(p: &Path) {
+    let _ = std::fs::create_dir_all(p);
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+}
+
+#[cfg(windows)]
+fn pick_folder() -> Option<String> {
+    rfd::FileDialog::new().pick_folder().map(|p| p.to_string_lossy().into_owned())
+}
+#[cfg(not(windows))]
+fn pick_folder() -> Option<String> {
+    None
+}
+#[cfg(windows)]
+fn pick_file(name: &str, ext: &[&str]) -> Option<String> {
+    rfd::FileDialog::new().add_filter(name, ext).pick_file().map(|p| p.to_string_lossy().into_owned())
+}
+#[cfg(not(windows))]
+fn pick_file(_: &str, _: &[&str]) -> Option<String> {
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Play,
+    Memory,
+    Runs,
+    Guide,
+}
+
+struct App {
+    s: Settings,
+    saved: Settings,
+    runs: Vec<Run>,
+    tab: Tab,
+    status: Arc<Mutex<Status>>,
+    message: Option<(String, bool)>,
+    compare: (Option<usize>, Option<usize>),
+    log_path: String,
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+        let s: Settings = load("launcher.json");
+        let runs: Vec<Run> = load("runs.json");
+        // `--tab=memory|runs|guide` opens on that tab (for screenshots and shortcuts).
+        let tab = match std::env::args().find_map(|a| a.strip_prefix("--tab=").map(str::to_owned)).as_deref() {
+            Some("memory") => Tab::Memory,
+            Some("runs") => Tab::Runs,
+            Some("guide") => Tab::Guide,
+            _ => Tab::Play,
+        };
+        App {
+            saved: s.clone(),
+            s,
+            runs,
+            tab,
+            status: Arc::default(),
+            message: None,
+            compare: (None, None),
+            log_path: String::new(),
+        }
+    }
+
+    fn say(&mut self, text: impl Into<String>, good: bool) {
+        self.message = Some((text.into(), good));
+    }
+
+    fn header(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            theme::logo(ui, 58.0);
+            ui.add_space(10.0);
+            ui.vertical(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("VIREON").size(34.0).strong().color(C::TEXT));
+                ui.label(RichText::new("Native execution. Virtual unity.").size(13.0).color(C::CYAN));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let running = self.status.lock().unwrap_or_else(|e| e.into_inner()).running;
+                match running {
+                    Some((pid, since)) => theme::chip(ui, &format!("RUNNING  pid {pid}  {}s", now().saturating_sub(since)), C::GOOD),
+                    None => {
+                        let runtime = find_runtime(&self.s);
+                        if self.s.problems(runtime.as_deref()).is_empty() {
+                            theme::chip(ui, "READY", C::CYAN)
+                        } else {
+                            theme::chip(ui, "SET UP", C::WARN)
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("Runs your own copy of the title through VIctory. No game files are included or changed.")
+                .size(11.5)
+                .color(C::DIM),
+        );
+        ui.add_space(6.0);
+        theme::accent_rule(ui);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (tab, name) in [(Tab::Play, "PLAY"), (Tab::Memory, "MEMORY  ·  NEXUS"), (Tab::Runs, "RUNS & COMPARE"), (Tab::Guide, "GUIDE")] {
+                if theme::tab(ui, name, self.tab == tab).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    fn path_row(ui: &mut egui::Ui, w: f32, label: &str, value: &mut String, hint: &str, file: Option<(&str, &[&str])>) {
+        ui.label(RichText::new(label).color(C::DIM));
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(value).hint_text(hint).desired_width(w));
+            if theme::small_button(ui, "Change…").clicked() {
+                let picked = match file {
+                    Some((name, ext)) => pick_file(name, ext),
+                    None => pick_folder(),
+                };
+                if let Some(p) = picked {
+                    *value = p;
+                }
+            }
+        });
+        ui.end_row();
+    }
+
+    fn play_tab(&mut self, ui: &mut egui::Ui) {
+        let s = &mut self.s;
+        theme::section(ui, "FILES");
+        let w = (ui.available_width() - 130.0 - 18.0 - 100.0).max(160.0);
+        egui::Grid::new("files").num_columns(2).spacing([18.0, 10.0]).min_col_width(130.0).show(ui, |ui| {
+            Self::path_row(ui, w, "Game folder", &mut s.game_dir, "folder with game_scarlett_master.exe (your own dump)", None);
+            Self::path_row(ui, w, "Runtime", &mut s.runtime, "auto: victory.exe beside VIREON or in the game folder", Some(("victory.exe", &["exe"])));
+            Self::path_row(ui, w, "Data folder", &mut s.home, "default: %LOCALAPPDATA%\\victory (VICTORY_HOME)", None);
+            Self::path_row(ui, w, "Cache folder", &mut s.cache_dir, "default: inside the data folder (VICTORY_CACHE_DIR)", None);
+        });
+        ui.add_space(8.0);
+        theme::section(ui, "PICTURE");
+        egui::Grid::new("picture").num_columns(2).spacing([18.0, 10.0]).min_col_width(130.0).show(ui, |ui| {
+            let w = ui.available_width();
+            ui.label(RichText::new("Console profile").color(C::DIM));
+            theme::combo(ui, "console", w, match s.console { Console::SeriesX => "Series X (1440p and up)", Console::SeriesS => "Series S (lighter, softer)" }, |ui| {
+                ui.selectable_value(&mut s.console, Console::SeriesX, "Series X (1440p and up)");
+                ui.selectable_value(&mut s.console, Console::SeriesS, "Series S (lighter, softer)");
+            });
+            ui.end_row();
+            match s.console {
+                Console::SeriesX => {
+                    ui.label(RichText::new("Resolution").color(C::DIM));
+                    theme::combo(ui, "res", w, s.res.label(), |ui| {
+                        for r in Res::ALL {
+                            ui.selectable_value(&mut s.res, r, r.label());
+                        }
+                    });
+                }
+                Console::SeriesS => {
+                    ui.label(RichText::new("Scene height").color(C::DIM));
+                    let cur = settings::S_HEIGHTS.iter().find(|(h, _)| *h == s.s_height).map_or("720p", |(_, l)| l);
+                    theme::combo(ui, "sres", w, cur, |ui| {
+                        for (h, l) in settings::S_HEIGHTS {
+                            ui.selectable_value(&mut s.s_height, h.to_owned(), l);
+                        }
+                    });
+                }
+            }
+            ui.end_row();
+            ui.label(RichText::new("DLSS").color(C::DIM));
+            let cur = settings::DLSS.iter().find(|(k, _)| *k == s.dlss).map_or("?", |(_, l)| l);
+            theme::combo(ui, "dlss", w, cur, |ui| {
+                for (k, l) in settings::DLSS {
+                    ui.selectable_value(&mut s.dlss, k.to_owned(), l);
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new("Frame generation").color(C::DIM));
+            let fg = if s.framegen < 2 { "Off".to_owned() } else { format!("{}x", s.framegen) };
+            theme::combo(ui, "fg", w, &fg, |ui| {
+                ui.selectable_value(&mut s.framegen, 0, "Off");
+                for n in 2..=6 {
+                    ui.selectable_value(&mut s.framegen, n, format!("{n}x{}", if n > 2 { "  (RTX 50 only)" } else { "" }));
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new("Frame gen type").color(C::DIM));
+            let cur = settings::FG_TYPES.iter().find(|(k, _)| *k == s.fg_type).map_or("?", |(_, l)| l);
+            theme::combo(ui, "fgt", w, cur, |ui| {
+                for (k, l) in settings::FG_TYPES {
+                    ui.selectable_value(&mut s.fg_type, k.to_owned(), l);
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new("Frame rate").color(C::DIM));
+            let cur = settings::FPS.iter().find(|(f, _)| *f == s.fps).map_or("custom".to_owned(), |(_, l)| (*l).to_owned());
+            theme::combo(ui, "fps", w, &cur, |ui| {
+                for (f, l) in settings::FPS {
+                    ui.selectable_value(&mut s.fps, f, l);
+                }
+            });
+            ui.end_row();
+        });
+        if s.framegen >= 2 && s.dlss == "off" {
+            theme::note(ui, "Frame generation needs DLSS upscaling on; with DLSS off it will be switched off at the start.", C::WARN);
+        }
+        if s.framegen >= 2 {
+            theme::note(ui, "Frame generation adds shown frames, not rendered ones. Compare runs with the same setting, and judge real speed with it off.", C::DIM);
+        }
+        ui.add_space(8.0);
+        theme::section(ui, "PROCESS");
+        egui::Grid::new("process").num_columns(2).spacing([18.0, 10.0]).min_col_width(130.0).show(ui, |ui| {
+            let w = ui.available_width();
+            ui.label(RichText::new("Process priority").color(C::DIM));
+            theme::combo(ui, "prio", w, s.priority.label(), |ui| {
+                for p in Priority::ALL {
+                    ui.selectable_value(&mut s.priority, p, p.label());
+                }
+            });
+            ui.end_row();
+            ui.label(RichText::new("Shaders").color(C::DIM));
+            ui.checkbox(&mut s.preload, "Preload every shader before the title starts (long, once per version)");
+            ui.end_row();
+            ui.label(RichText::new("F1 menu").color(C::DIM));
+            ui.checkbox(&mut s.override_menu, "Launcher choices override what the F1 menu saved");
+            ui.end_row();
+            ui.label(RichText::new("Run label").color(C::DIM));
+            ui.add(egui::TextEdit::singleline(&mut s.run_label).hint_text("e.g. downtown drive, rain, after driver 6xx").desired_width(w));
+            ui.end_row();
+        });
+    }
+
+    fn memory_tab(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "PRESET");
+        ui.label(
+            RichText::new(
+                "Every switch below already exists in the runtime and is off in its shipped settings. A preset turns a \
+                 tested set on; play the same route with each and compare them on the RUNS tab.",
+            )
+            .color(C::DIM)
+            .size(12.0),
+        );
+        ui.add_space(6.0);
+        ui.horizontal_wrapped(|ui| {
+            for p in Preset::ALL {
+                if theme::preset_card(ui, p.label(), p.blurb(), self.s.preset == p).clicked() {
+                    if p == Preset::Custom && self.s.preset != Preset::Custom {
+                        self.s.custom = self.s.preset.experiments().iter().map(|e| (*e).to_owned()).collect();
+                    }
+                    self.s.preset = p;
+                }
+            }
+        });
+        ui.add_space(10.0);
+        theme::section(ui, "EXPERIMENTS");
+        let on: Vec<&str> = self.s.experiments_on().iter().map(|e| e.id).collect();
+        let custom = self.s.preset == Preset::Custom;
+        for e in EXPERIMENTS {
+            theme::card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut checked = on.contains(&e.id);
+                    let resp = ui.add_enabled(custom, egui::Checkbox::new(&mut checked, RichText::new(e.title).strong().color(C::TEXT)));
+                    if resp.changed() {
+                        self.s.custom.retain(|c| c != e.id);
+                        if checked {
+                            self.s.custom.push(e.id.to_owned());
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let colour = match e.risk {
+                            settings::Risk::Low => C::GOOD,
+                            settings::Risk::Medium => C::WARN,
+                            settings::Risk::High => C::BAD,
+                            settings::Risk::Diagnostic => C::VIOLET,
+                        };
+                        theme::chip(ui, e.risk.label(), colour);
+                    });
+                });
+                ui.label(RichText::new(e.what).size(12.0).color(C::TEXT_SOFT));
+                let sw: Vec<String> = e.switches.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                ui.label(RichText::new(format!("{}   ·   {}", sw.join(" "), e.source)).size(10.5).monospace().color(C::DIM));
+            });
+            ui.add_space(4.0);
+        }
+        if !custom {
+            theme::note(ui, "Choose Custom to pick experiments one by one.", C::DIM);
+        }
+        ui.add_space(8.0);
+        theme::section(ui, "FURTHER SWITCHES");
+        ui.label(RichText::new("One VICTORY_NAME=value per line; these win over the preset. # starts a comment.").size(12.0).color(C::DIM));
+        ui.add(egui::TextEdit::multiline(&mut self.s.extra).code_editor().desired_rows(4).desired_width(f32::INFINITY));
+        for bad in self.s.bad_extra_lines() {
+            theme::note(ui, &format!("Ignored (not VICTORY_NAME=value): {bad}"), C::WARN);
+        }
+        ui.add_space(8.0);
+        theme::section(ui, "COMMAND");
+        let runtime = find_runtime(&self.s).map_or("victory.exe".to_owned(), |p| p.to_string_lossy().into_owned());
+        let mut line = format!("\"{runtime}\" {}", self.s.args().iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" "));
+        ui.add(egui::TextEdit::multiline(&mut line).code_editor().desired_rows(3).desired_width(f32::INFINITY).interactive(true));
+    }
+
+    fn runs_tab(&mut self, ui: &mut egui::Ui) {
+        theme::section(ui, "MEASURE");
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Leave out the first").color(C::DIM));
+            ui.add(egui::DragValue::new(&mut self.s.skip_seconds).range(0..=600).suffix(" s"));
+            ui.label(RichText::new("of each run (loading, shader warm-up).").color(C::DIM));
+            if theme::small_button(ui, "Re-read all").clicked() {
+                for r in &mut self.runs {
+                    if !r.log.is_empty() {
+                        r.stats = read_stats(Path::new(&r.log), self.s.skip_seconds);
+                    }
+                }
+                save("runs.json", &self.runs);
+            }
+        });
+        ui.horizontal(|ui| {
+            let w = ui.available_width() - 210.0;
+            ui.add(egui::TextEdit::singleline(&mut self.log_path).hint_text("a play log to add (victory-nvidia-play-….log)").desired_width(w.max(120.0)));
+            if theme::small_button(ui, "Browse…").clicked()
+                && let Some(p) = pick_file("play log", &["log", "txt"])
+            {
+                self.log_path = p;
+            }
+            if theme::small_button(ui, "Add log").clicked() {
+                let path = PathBuf::from(self.log_path.trim());
+                match read_stats(&path, self.s.skip_seconds) {
+                    Some(stats) => {
+                        let started = path.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(now(), |d| d.as_secs());
+                        self.runs.push(Run {
+                            started,
+                            label: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                            preset: "imported".into(),
+                            summary: String::new(),
+                            switches: Vec::new(),
+                            framegen: false,
+                            log: path.to_string_lossy().into_owned(),
+                            stats: Some(stats),
+                            note: String::new(),
+                        });
+                        save("runs.json", &self.runs);
+                        self.say("Log added.", true);
+                    }
+                    None => self.say("No frame lines found in that file (after the skipped start).", false),
+                }
+            }
+        });
+        ui.add_space(8.0);
+        theme::section(ui, "HISTORY");
+        if self.runs.is_empty() {
+            theme::note(ui, "No runs yet. Press PLAY, play a route for a few minutes, quit the game: its numbers appear here.", C::DIM);
+            return;
+        }
+        let mut delete = None;
+        egui::Grid::new("runs").striped(true).num_columns(10).spacing([10.0, 6.0]).show(ui, |ui| {
+            for h in ["A", "B", "When (UTC)", "Run", "Avg fps", "Median", "p99", "Hitch/min", "Bound", ""] {
+                ui.label(RichText::new(h).size(11.0).strong().color(C::DIM));
+            }
+            ui.end_row();
+            for i in (0..self.runs.len()).rev() {
+                let r = &self.runs[i];
+                ui.radio_value(&mut self.compare.0, Some(i), "");
+                ui.radio_value(&mut self.compare.1, Some(i), "");
+                ui.label(RichText::new(when(r.started)).size(11.5).color(C::TEXT_SOFT));
+                let title = if r.label.is_empty() { r.preset.clone() } else { format!("{} · {}", r.label, r.preset) };
+                ui.label(RichText::new(title).strong().color(C::TEXT)).on_hover_text(format!(
+                    "{}\n{}\n{}{}",
+                    r.summary,
+                    r.switches.join("\n"),
+                    r.log,
+                    if r.note.is_empty() { String::new() } else { format!("\n{}", r.note) }
+                ));
+                match &r.stats {
+                    Some(st) => {
+                        let fg = if r.framegen { " FG" } else { "" };
+                        ui.label(RichText::new(format!("{:.1}{fg}", st.avg_fps)).strong().color(C::CYAN));
+                        ui.label(format!("{:.1} ms", st.median_ms));
+                        ui.label(format!("{:.1} ms", st.p99_ms));
+                        ui.label(format!("{:.1}", st.hitches_per_min()));
+                        ui.label(RichText::new(st.bound()).size(11.5).color(C::TEXT_SOFT));
+                    }
+                    None => {
+                        ui.label(RichText::new("—").color(C::DIM));
+                        ui.label("");
+                        ui.label("");
+                        ui.label("");
+                        ui.label(RichText::new(if r.note.is_empty() { "no numbers" } else { r.note.as_str() }).size(11.0).color(C::WARN));
+                    }
+                }
+                if ui.small_button("Remove").on_hover_text("Remove from history").clicked() {
+                    delete = Some(i);
+                }
+                ui.end_row();
+            }
+        });
+        if let Some(i) = delete {
+            self.runs.remove(i);
+            self.compare = (None, None);
+            save("runs.json", &self.runs);
+        }
+        ui.add_space(10.0);
+        theme::section(ui, "COMPARE  A  vs  B");
+        let pair = match self.compare {
+            (Some(a), Some(b)) if a != b && a < self.runs.len() && b < self.runs.len() => Some((a, b)),
+            _ => None,
+        };
+        let Some((a, b)) = pair else {
+            theme::note(ui, "Pick a run in column A (the baseline) and another in column B.", C::DIM);
+            return;
+        };
+        let (ra, rb) = (&self.runs[a], &self.runs[b]);
+        let (Some(sa), Some(sb)) = (&ra.stats, &rb.stats) else {
+            theme::note(ui, "Both runs need numbers.", C::WARN);
+            return;
+        };
+        if ra.framegen != rb.framegen {
+            theme::note(ui, "One run has frame generation and the other not: the fps are not comparable.", C::WARN);
+        }
+        if (sa.seconds.min(sb.seconds)) < 60.0 {
+            theme::note(ui, "A run shorter than a minute: run-to-run noise can be bigger than the difference.", C::WARN);
+        }
+        theme::card(ui, |ui| {
+            egui::Grid::new("cmp").num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
+                for h in ["", "A", "B", "Change"] {
+                    ui.label(RichText::new(h).strong().color(C::DIM));
+                }
+                ui.end_row();
+                let rows: [(&str, f64, f64, bool, &str); 6] = [
+                    ("Average fps", sa.avg_fps, sb.avg_fps, true, ""),
+                    ("Median frame", sa.median_ms, sb.median_ms, false, " ms"),
+                    ("p99 frame", sa.p99_ms, sb.p99_ms, false, " ms"),
+                    ("Longest frame", sa.longest_ms, sb.longest_ms, false, " ms"),
+                    ("Hitches > 50 ms / min", sa.hitches_per_min(), sb.hitches_per_min(), false, ""),
+                    ("Preparing (CPU)", sa.preparing_ms.unwrap_or(0.0), sb.preparing_ms.unwrap_or(0.0), false, " ms"),
+                ];
+                for (name, x, y, up, unit) in rows {
+                    ui.label(RichText::new(name).color(C::TEXT_SOFT));
+                    ui.label(format!("{x:.1}{unit}"));
+                    ui.label(format!("{y:.1}{unit}"));
+                    match runs::change(x, y, up) {
+                        Some((pct, good)) if pct.abs() >= 0.05 => {
+                            ui.label(RichText::new(format!("{pct:+.1}%")).strong().color(if good { C::GOOD } else { C::BAD }))
+                        }
+                        Some(_) => ui.label(RichText::new("same").color(C::DIM)),
+                        None => ui.label(RichText::new("—").color(C::DIM)),
+                    };
+                    ui.end_row();
+                }
+            });
+        });
+        let only_b: Vec<&String> = rb.switches.iter().filter(|s| !ra.switches.contains(s)).collect();
+        let only_a: Vec<&String> = ra.switches.iter().filter(|s| !rb.switches.contains(s)).collect();
+        if !only_a.is_empty() || !only_b.is_empty() {
+            ui.add_space(4.0);
+            ui.label(RichText::new(format!(
+                "Switches only in A: {}\nSwitches only in B: {}",
+                if only_a.is_empty() { "none".into() } else { only_a.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") },
+                if only_b.is_empty() { "none".into() } else { only_b.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ") },
+            )).monospace().size(11.0).color(C::DIM));
+        }
+    }
+
+    fn guide_tab(ui: &mut egui::Ui) {
+        let steps: [(&str, &str); 6] = [
+            ("1. Baseline", "Preset Shipped, frame generation off. Play one fixed route (same save, same time of day) for 3-5 minutes and quit."),
+            ("2. One change", "Switch one preset or one experiment. Play the same route again. Never change two things between A and B."),
+            ("3. Repeat", "Do each setting at least twice. If A vs A differs by more than B vs A, the difference is noise."),
+            ("4. Read the bound", "'CPU' (the submitting thread) means preparing submissions is the frame: memory and translation work helps. 'GPU' means shader cost: lower DLSS or the scene size."),
+            ("5. Watch the picture", "Flicker, black faces, missing objects or stale lighting mean an experiment is wrong for your machine, whatever its fps. Turn it off and note it."),
+            ("6. Report", "Keep the play log of any run that crashes or misdraws: Runs → hover a run to see its log path."),
+        ];
+        theme::section(ui, "HOW TO FIND YOUR FASTEST SAFE SETTINGS");
+        for (t, d) in steps {
+            theme::card(ui, |ui| {
+                ui.label(RichText::new(t).strong().color(C::CYAN));
+                ui.label(RichText::new(d).color(C::TEXT_SOFT));
+            });
+            ui.add_space(4.0);
+        }
+        ui.add_space(6.0);
+        theme::section(ui, "WHAT IS NEXUS?");
+        ui.label(RichText::new(
+            "The console has one memory that the CPU and GPU share; a PC has two. Most of the runtime's lost time is noticing \
+             what each side wrote, copying it across, and waiting until that is safe. NEXUS is VIREON's plan to do less of \
+             each: copies that live once in CPU-mapped video memory, nothing copied back that the title never reads, and only \
+             the changed 4 KiB of a 64 KiB piece fetched. The roadmap is docs/vireon/ROADMAP.md in the repository.",
+        ).color(C::TEXT_SOFT));
+    }
+
+    fn bottom(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some((m, good)) = &self.message {
+            ui.label(RichText::new(m).color(if *good { C::GOOD } else { C::WARN }));
+        }
+        let runtime = find_runtime(&self.s);
+        let problems = self.s.problems(runtime.as_deref());
+        if self.message.is_none()
+            && let Some(p) = problems.first()
+        {
+            ui.label(RichText::new(p).color(C::WARN));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let running = self.status.lock().unwrap_or_else(|e| e.into_inner()).running.is_some();
+            let play = ui.add_enabled(problems.is_empty() && !running, theme::play_button(if running { "RUNNING" } else { "PLAY" }));
+            if play.clicked() {
+                match start(&self.s, self.status.clone(), Some(ctx.clone())) {
+                    Ok(pid) => {
+                        save("launcher.json", &self.s);
+                        self.say(format!("Started (pid {pid}). Its numbers appear on RUNS when the game closes."), true);
+                    }
+                    Err(e) => self.say(e, false),
+                }
+            }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::wide_button(ui, "Close").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if theme::wide_button(ui, "Logs").clicked()
+                    && let Some(h) = victory_home(&self.s)
+                {
+                    open_folder(&h.join("logs"));
+                }
+                if theme::wide_button(ui, "Desktop shortcut").clicked() {
+                    match make_shortcuts() {
+                        Ok(()) => self.say("Shortcuts 'VIREON' and 'VIREON Play' are on the desktop.", true),
+                        Err(e) => self.say(e, false),
+                    }
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        {
+            let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.finished.is_empty() {
+                let new: Vec<Run> = std::mem::take(&mut st.finished);
+                drop(st);
+                let n = new.len();
+                self.runs.extend(new);
+                save("runs.json", &self.runs);
+                self.tab = Tab::Runs;
+                self.say(format!("{n} run{} added to the history.", if n == 1 { "" } else { "s" }), true);
+            } else if let Some(e) = st.error.take() {
+                drop(st);
+                self.say(e, false);
+            }
+        }
+        if self.status.lock().unwrap_or_else(|e| e.into_inner()).running.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        egui::TopBottomPanel::top("head").frame(theme::panel_frame(16, 14)).show(ctx, |ui| self.header(ui));
+        egui::TopBottomPanel::bottom("foot").frame(theme::panel_frame(16, 12)).show(ctx, |ui| self.bottom(ui, ctx));
+        egui::CentralPanel::default().frame(theme::body_frame()).show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
+                ui.add_space(4.0);
+                match self.tab {
+                    Tab::Play => self.play_tab(ui),
+                    Tab::Memory => self.memory_tab(ui),
+                    Tab::Runs => self.runs_tab(ui),
+                    Tab::Guide => Self::guide_tab(ui),
+                }
+                ui.add_space(12.0);
+            });
+        });
+        if self.s != self.saved {
+            save("launcher.json", &self.s);
+            self.saved = self.s.clone();
+        }
+    }
+}
+
+fn headless_play() -> std::process::ExitCode {
+    let s: Settings = load("launcher.json");
+    let status: Arc<Mutex<Status>> = Arc::default();
+    if let Err(e) = start(&s, status.clone(), None) {
+        eprintln!("VIREON: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+        if st.running.is_none() && !st.finished.is_empty() {
+            let mut all: Vec<Run> = load("runs.json");
+            all.append(&mut st.finished);
+            save("runs.json", &all);
+            return std::process::ExitCode::SUCCESS;
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    if std::env::args().any(|a| a == "--play") {
+        return headless_play();
+    }
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("VIREON")
+            .with_inner_size([780.0, 940.0])
+            .with_min_inner_size([620.0, 640.0]),
+        ..Default::default()
+    };
+    match eframe::run_native("VIREON", options, Box::new(|cc| Ok(Box::new(App::new(cc))))) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("VIREON: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn when_prints_utc() {
+        assert_eq!(super::when(0), "1970-01-01 00:00");
+        assert_eq!(super::when(951_868_800 + 3_660), "2000-03-01 01:01");
+    }
+}
+

@@ -1,3 +1,26 @@
+# VIREON
+
+**Native execution. Virtual unity.** VIREON is a fork of
+[VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (GPL-3.0-or-later; all
+upstream credit and history stays with its authors). Everything below the line is the
+upstream README and still applies. VIREON adds:
+
+- **The VIREON launcher** ([`launcher/`](launcher/README.md)): a desktop app that starts
+  `victory.exe play` with your picture settings and named sets of memory experiments. It
+  reads each run's frame times from the play log and compares any two runs.
+- **NEXUS** ([`crates/vireon-nexus`](crates/vireon-nexus/src/lib.rs)): the platform-free core
+  of the memory work. It fetches only the 4 KiB sub-pages a shader changed instead of whole
+  64 KiB pieces, keeps shader writes owed until something reads them, and sorts copies into
+  read classes with hysteresis. It is tested against a reference memory and not yet wired
+  into the runtime.
+- **The plan** ([`docs/vireon/ROADMAP.md`](docs/vireon/ROADMAP.md)), and a prompt for
+  continuing the work with Claude Code on a Windows PC
+  ([`docs/vireon/CLAUDE_PROMPT.md`](docs/vireon/CLAUDE_PROMPT.md)).
+
+This repository contains no game files. You need your own dump of the title.
+
+---
+
 # VIctory on NVIDIA
 
 > **Reporting a problem?** Please attach **both** logs from the run that went

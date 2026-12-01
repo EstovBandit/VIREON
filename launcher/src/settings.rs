@@ -1,0 +1,500 @@
+//! What the launcher remembers, and how it becomes a start of `victory.exe play`.
+//!
+//! Two facts of `victory play` shape this file (`apps/victory/src/play.rs`, `settings`):
+//!
+//! - The F1 menu's saved choices (`VICTORY_MENU_*` in `victory-settings.txt`) win over the
+//!   command line for console, resolution, DLSS, frame generation and the frame cap. So the
+//!   launcher writes those keys into the file before a start (unless told not to), otherwise
+//!   a choice made here would be silently overridden by an older one made in F1.
+//! - Every other `VICTORY_*` variable in the environment is cleared at a start, except a
+//!   short list of paths. Switches therefore travel as `--set NAME=VALUE`, which wins over
+//!   both the built-in settings and the menu file.
+
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Console {
+    SeriesX,
+    SeriesS,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Res {
+    Native1440,
+    Up1080To1440,
+    Uhd4k,
+}
+
+impl Res {
+    pub const ALL: [Res; 3] = [Res::Native1440, Res::Up1080To1440, Res::Uhd4k];
+    pub fn arg(self) -> &'static str {
+        match self {
+            Res::Native1440 => "1440",
+            Res::Up1080To1440 => "1080to1440",
+            Res::Uhd4k => "4k",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Res::Native1440 => "1440p native (Series X profile)",
+            Res::Up1080To1440 => "1080p scene, upscaled to 1440p",
+            Res::Uhd4k => "4K output (the title's stock size)",
+        }
+    }
+}
+
+/// Series S scene heights the F1 menu offers.
+pub const S_HEIGHTS: [(&str, &str); 4] =
+    [("720", "720p (native S)"), ("626", "626p"), ("540", "540p"), ("360", "360p (fastest)")];
+
+pub const DLSS: [(&str, &str); 6] = [
+    ("off", "Off (the title's own upscaling)"),
+    ("dlaa", "DLAA (native resolution)"),
+    ("quality", "Quality (scene at 67%)"),
+    ("balanced", "Balanced (scene at 58%)"),
+    ("performance", "Performance (scene at 50%)"),
+    ("ultraperformance", "Ultra performance (scene at 33%)"),
+];
+
+pub const FG_TYPES: [(&str, &str); 4] = [
+    ("auto", "Auto (DLSS FG on RTX 40/50, else FSR 3)"),
+    ("dlss", "DLSS frame generation"),
+    ("fsr", "AMD FSR 3 frame generation"),
+    ("fsr4", "FSR 4 (experimental, 2x at most)"),
+];
+
+pub const FPS: [(u32, &str); 5] =
+    [(30, "30 fps (the title's own rate)"), (40, "40 fps"), (60, "60 fps"), (120, "120 fps"), (1000, "Uncapped")];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Priority {
+    Normal,
+    AboveNormal,
+    High,
+}
+
+impl Priority {
+    pub const ALL: [Priority; 3] = [Priority::Normal, Priority::AboveNormal, Priority::High];
+    pub fn label(self) -> &'static str {
+        match self {
+            Priority::Normal => "Normal",
+            Priority::AboveNormal => "Above normal",
+            Priority::High => "High",
+        }
+    }
+    /// The Windows process creation flag for this class.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn creation_flag(self) -> u32 {
+        match self {
+            Priority::Normal => 0x0000_0020,      // NORMAL_PRIORITY_CLASS
+            Priority::AboveNormal => 0x0000_8000, // ABOVE_NORMAL_PRIORITY_CLASS
+            Priority::High => 0x0000_0080,        // HIGH_PRIORITY_CLASS
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Risk {
+    Low,
+    Medium,
+    High,
+    Diagnostic,
+}
+
+impl Risk {
+    pub fn label(self) -> &'static str {
+        match self {
+            Risk::Low => "LOW RISK",
+            Risk::Medium => "MEDIUM RISK",
+            Risk::High => "HIGH RISK",
+            Risk::Diagnostic => "DIAGNOSTIC",
+        }
+    }
+}
+
+/// One memory or pacing experiment: switches the runtime already has, off in its shipped
+/// settings. Each names the section of `docs/unified-memory-audit.md` (or the source) that
+/// says what it does and what is known about it. None of these is new runtime behaviour;
+/// the launcher only makes them easy to turn on and to measure against each other.
+pub struct Experiment {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub switches: &'static [(&'static str, &'static str)],
+    pub risk: Risk,
+    pub what: &'static str,
+    pub source: &'static str,
+}
+
+pub const EXPERIMENTS: &[Experiment] = &[
+    Experiment {
+        id: "pipeline_wait",
+        title: "Short pipeline waits",
+        switches: &[("VICTORY_PIPELINE_WAIT_MS", "50")],
+        risk: Risk::Low,
+        what: "A frame waits at most 50 ms (instead of 500) for pipelines still being built. Fewer \
+               200 ms+ hitches while the world streams in; a new object can appear a frame or two late.",
+        source: "audit 7.2 item 2 (pipeline/make.rs wait_budget)",
+    },
+    Experiment {
+        id: "windows_bar",
+        title: "Windows in CPU-mapped VRAM (10-12 GB cards)",
+        switches: &[("VICTORY_WINDOWS_BAR_MB", "2048")],
+        risk: Risk::Medium,
+        what: "Copies of title memory outside buffers live once, in card memory the CPU writes through \
+               Resizable BAR: no system-memory side, no send. On by itself only on 16 GB cards; on a \
+               10-12 GB card it competes with textures. Needs Resizable BAR on.",
+        source: "audit 3.6 U3; shadow.rs window_mapped_most (RTX 5080: lists 26 ms instead of 29)",
+    },
+    Experiment {
+        id: "wc_bar",
+        title: "Write-combined buffers in CPU-mapped VRAM",
+        switches: &[("VICTORY_WC_BAR", "1")],
+        risk: Risk::Medium,
+        what: "Buffers the title only writes get one copy in card memory the CPU maps: no CPU side, no \
+               hashes, no compare. Removes the system-memory side of the 2-3 GB write-combined regions. \
+               Needs Resizable BAR. No in-game result recorded yet.",
+        source: "audit 3.6 U3; shadow.rs (VICTORY_WC_BAR)",
+    },
+    Experiment {
+        id: "levels_on_demand",
+        title: "Texture levels on demand",
+        switches: &[("VICTORY_LEVELS_ON_DEMAND", "1")],
+        risk: Risk::Medium,
+        what: "Streamed textures take card memory only for the mip levels the title holds: 2.2-3.0 GB \
+               less VRAM by the code's own count. Shipped off because foliage flickered (2026-11-28).",
+        source: "audit 5.1; tiles.rs",
+    },
+    Experiment {
+        id: "two_frames",
+        title: "Two presents in the air",
+        switches: &[("VICTORY_SUBMIT_FRAMES", "2")],
+        risk: Risk::High,
+        what: "Lets the next frame's submissions start while the last present is still queued. Can hide \
+               preparing time behind the card; adds a frame of latency and memory in flight.",
+        source: "audit 4.2 (queue/behind.rs)",
+    },
+    Experiment {
+        id: "fetch_check",
+        title: "Check copy-backs for torn reads",
+        switches: &[("VICTORY_FETCH_CHECK", "1")],
+        risk: Risk::Diagnostic,
+        what: "Hashes each piece fetched on the copy queue to catch bytes a later submission wrote \
+               mid-copy. Costs 3-4 ms per 96 MB; use it to test whether a glitch is a torn copy-back.",
+        source: "audit 3.6 U6; host/torn.rs",
+    },
+    Experiment {
+        id: "upcopy_check",
+        title: "Verify copies sent to the card",
+        switches: &[("VICTORY_UPCOPY_CHECK", "1")],
+        risk: Risk::Diagnostic,
+        what: "Compares what was sent up against title memory at rest. Slow; for judging whether a memory \
+               experiment above is correct, not for play.",
+        source: "audit 3.6 U2; host/upcheck.rs",
+    },
+];
+
+/// A named set of experiments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Preset {
+    Shipped,
+    Steady,
+    Nexus,
+    Custom,
+}
+
+impl Preset {
+    pub const ALL: [Preset; 4] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Shipped => "Shipped",
+            Preset::Steady => "Steady",
+            Preset::Nexus => "NEXUS",
+            Preset::Custom => "Custom",
+        }
+    }
+    pub fn blurb(self) -> &'static str {
+        match self {
+            Preset::Shipped => "Exactly the fork's tested settings. The baseline every other run is compared with.",
+            Preset::Steady => "Shipped + short pipeline waits: aims at the long hitches first.",
+            Preset::Nexus => "Steady + one-sided copies in CPU-mapped VRAM + texture levels on demand. \
+                              Fewest copies, least memory; needs Resizable BAR. Watch for flicker.",
+            Preset::Custom => "Pick experiments one by one below.",
+        }
+    }
+    /// The experiments this preset turns on (Custom: none of its own).
+    pub fn experiments(self) -> &'static [&'static str] {
+        match self {
+            Preset::Shipped | Preset::Custom => &[],
+            Preset::Steady => &["pipeline_wait"],
+            Preset::Nexus => &["pipeline_wait", "windows_bar", "wc_bar", "levels_on_demand"],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub game_dir: String,
+    /// `victory.exe`; empty: beside the launcher, else in the game folder.
+    pub runtime: String,
+    /// `VICTORY_HOME`; empty: `%LOCALAPPDATA%\victory`.
+    pub home: String,
+    pub cache_dir: String,
+    pub console: Console,
+    pub res: Res,
+    pub s_height: String,
+    pub dlss: String,
+    /// 0: off; 2 to 6: frames shown per frame rendered.
+    pub framegen: u32,
+    pub fg_type: String,
+    pub fps: u32,
+    pub priority: Priority,
+    pub preload: bool,
+    pub preset: Preset,
+    /// Experiments picked by hand (used with `Preset::Custom`).
+    pub custom: Vec<String>,
+    /// More `NAME=VALUE` lines.
+    pub extra: String,
+    /// Write the F1 menu's saved choices so the ones here take effect.
+    pub override_menu: bool,
+    /// Seconds of each run left out of its numbers (loading, shader warm-up).
+    pub skip_seconds: u32,
+    /// A free-form label for the next run ("downtown drive", "after driver update").
+    pub run_label: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            game_dir: String::new(),
+            runtime: String::new(),
+            home: String::new(),
+            cache_dir: String::new(),
+            console: Console::SeriesX,
+            res: Res::Native1440,
+            s_height: "720".into(),
+            dlss: "quality".into(),
+            framegen: 0,
+            fg_type: "auto".into(),
+            fps: 1000,
+            priority: Priority::AboveNormal,
+            preload: false,
+            preset: Preset::Shipped,
+            custom: Vec::new(),
+            extra: String::new(),
+            override_menu: true,
+            skip_seconds: 30,
+            run_label: String::new(),
+        }
+    }
+}
+
+pub const GAME_EXE: &str = "game_scarlett_master.exe";
+
+impl Settings {
+    pub fn experiments_on(&self) -> Vec<&'static Experiment> {
+        let ids: Vec<&str> = match self.preset {
+            Preset::Custom => self.custom.iter().map(String::as_str).collect(),
+            p => p.experiments().to_vec(),
+        };
+        EXPERIMENTS.iter().filter(|e| ids.contains(&e.id)).collect()
+    }
+
+    /// `NAME=VALUE` pairs from the experiments, then the extra lines (which win).
+    pub fn switches(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut put = |k: &str, v: &str| {
+            out.retain(|(n, _)| n != k);
+            out.push((k.to_owned(), v.to_owned()));
+        };
+        for e in self.experiments_on() {
+            for (k, v) in e.switches {
+                put(k, v);
+            }
+        }
+        for line in self.extra.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let k = k.trim();
+                if k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_') {
+                    put(k, v.trim());
+                }
+            }
+        }
+        out
+    }
+
+    /// Lines of the extra switches that are not `VICTORY_NAME=value`, to show as a warning.
+    pub fn bad_extra_lines(&self) -> Vec<String> {
+        self.extra
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter(|l| {
+                !l.split_once('=').is_some_and(|(k, _)| {
+                    let k = k.trim();
+                    k.starts_with("VICTORY_") && k.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                })
+            })
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn game_exe(&self) -> PathBuf {
+        Path::new(&self.game_dir).join(GAME_EXE)
+    }
+
+    /// The arguments after `victory.exe`.
+    pub fn args(&self) -> Vec<String> {
+        let mut a = vec!["play".to_owned(), self.game_exe().to_string_lossy().into_owned()];
+        if self.console == Console::SeriesS {
+            a.push("--series-s".into());
+        }
+        a.extend(["--res".into(), self.res.arg().into()]);
+        a.extend(["--dlss".into(), self.dlss.clone()]);
+        if (2..=6).contains(&self.framegen) {
+            a.extend(["--framegen".into(), self.framegen.to_string()]);
+        }
+        a.extend(["--fg-type".into(), self.fg_type.clone()]);
+        a.extend(["--fps".into(), self.fps.clamp(1, 1000).to_string()]);
+        if self.preload {
+            a.push("--preload".into());
+        }
+        for (k, v) in self.switches() {
+            a.push("--set".into());
+            a.push(format!("{k}={v}"));
+        }
+        a
+    }
+
+    /// The F1 menu keys the launcher owns, as `victory play` reads them.
+    pub fn menu_keys(&self) -> Vec<(&'static str, String)> {
+        vec![
+            ("VICTORY_MENU_CONSOLE", if self.console == Console::SeriesS { "series-s" } else { "series-x" }.to_owned()),
+            ("VICTORY_MENU_RES", self.res.arg().to_owned()),
+            ("VICTORY_MENU_S_RES", self.s_height.clone()),
+            ("VICTORY_MENU_DLSS", self.dlss.clone()),
+            ("VICTORY_MENU_FRAMEGEN", if (2..=6).contains(&self.framegen) { self.framegen.to_string() } else { "0".into() }),
+            ("VICTORY_MENU_FG_TYPE", self.fg_type.clone()),
+            ("VICTORY_MENU_FPS", self.fps.clamp(1, 1000).to_string()),
+        ]
+    }
+
+    /// A short name of this configuration for the run history.
+    pub fn summary(&self) -> String {
+        let console = match self.console {
+            Console::SeriesX => format!("X {}", self.res.arg()),
+            Console::SeriesS => format!("S {}p", self.s_height),
+        };
+        let fg = if (2..=6).contains(&self.framegen) { format!(", FG {}x", self.framegen) } else { String::new() };
+        let fps = if self.fps >= 1000 { "uncapped".to_owned() } else { format!("{} cap", self.fps) };
+        format!("{console}, DLSS {}{fg}, {fps}", self.dlss)
+    }
+
+    /// Plain-language problems that would stop a start.
+    pub fn problems(&self, runtime: Option<&Path>) -> Vec<String> {
+        let mut p = Vec::new();
+        if self.game_dir.trim().is_empty() {
+            p.push("Choose the folder that holds your own dump of the title.".to_owned());
+        } else if !self.game_exe().is_file() {
+            p.push(format!("No {GAME_EXE} in the game folder."));
+        }
+        if runtime.is_none() {
+            p.push("victory.exe not found: put it beside this launcher or in the game folder, or choose it.".to_owned());
+        }
+        p
+    }
+}
+
+/// `victory-settings.txt` with the launcher's menu keys put in: every earlier line of those
+/// keys is dropped (the last line of a key wins at a start, so leaving them would also work,
+/// but the file would grow every start) and the new ones appended. Other lines stay as they
+/// are, in order, with the file's own line ending.
+pub fn merge_menu(text: &str, keys: &[(&str, String)]) -> String {
+    let eol = if text.contains("\r\n") || text.is_empty() { "\r\n" } else { "\n" };
+    let mut out = String::with_capacity(text.len() + 256);
+    for line in text.lines() {
+        let key = line.split_once('=').map(|(k, _)| k.trim());
+        if key.is_some_and(|k| keys.iter().any(|(n, _)| *n == k)) {
+            continue;
+        }
+        if line.trim() == LAUNCHER_MARK {
+            continue;
+        }
+        out.push_str(line);
+        out.push_str(eol);
+    }
+    out.push_str(LAUNCHER_MARK);
+    out.push_str(eol);
+    for (k, v) in keys {
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+        out.push_str(eol);
+    }
+    out
+}
+
+const LAUNCHER_MARK: &str = "# Set by the VIREON launcher";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_keys_replace_old_ones_and_keep_the_rest() {
+        let text = "# Saved by the F1 menu\r\nVICTORY_MENU_DLSS=dlaa\r\nVICTORY_PAD_BUTTONS=x\r\nVICTORY_MENU_FPS=30\r\n";
+        let s = Settings { dlss: "performance".into(), fps: 60, ..Settings::default() };
+        let merged = merge_menu(text, &s.menu_keys());
+        assert!(merged.contains("VICTORY_PAD_BUTTONS=x\r\n"));
+        assert_eq!(merged.matches("VICTORY_MENU_DLSS=").count(), 1);
+        assert!(merged.contains("VICTORY_MENU_DLSS=performance\r\n"));
+        assert!(merged.contains("VICTORY_MENU_FPS=60\r\n"));
+        // Merging twice changes nothing.
+        assert_eq!(merge_menu(&merged, &s.menu_keys()), merged);
+    }
+
+    #[test]
+    fn extra_lines_win_over_presets_and_bad_lines_are_dropped() {
+        let s = Settings {
+            preset: Preset::Steady,
+            extra: "VICTORY_PIPELINE_WAIT_MS=33\n# note\nnot a switch\nvictory_lower=1\n".into(),
+            ..Settings::default()
+        };
+        assert_eq!(s.switches(), vec![("VICTORY_PIPELINE_WAIT_MS".to_owned(), "33".to_owned())]);
+        assert_eq!(s.bad_extra_lines(), vec!["not a switch".to_owned(), "victory_lower=1".to_owned()]);
+    }
+
+    #[test]
+    fn args_name_every_choice() {
+        let s = Settings {
+            game_dir: "G".into(),
+            console: Console::SeriesS,
+            framegen: 2,
+            fg_type: "fsr".into(),
+            fps: 60,
+            preset: Preset::Custom,
+            custom: vec!["wc_bar".into()],
+            ..Settings::default()
+        };
+        let a = s.args().join(" ");
+        assert!(a.starts_with("play "));
+        assert!(a.contains("--series-s"));
+        assert!(a.contains("--framegen 2 --fg-type fsr --fps 60"));
+        assert!(a.ends_with("--set VICTORY_WC_BAR=1"));
+    }
+
+    #[test]
+    fn every_preset_names_known_experiments() {
+        for p in Preset::ALL {
+            for id in p.experiments() {
+                assert!(EXPERIMENTS.iter().any(|e| e.id == *id), "{id}");
+            }
+        }
+    }
+}

@@ -1,0 +1,40 @@
+name: Launcher
+
+# Builds the VIREON launcher (launcher/, a workspace of its own) and keeps vireon.exe as an
+# artifact of the run: Actions -> Launcher -> the latest run -> vireon-launcher.
+on:
+  push:
+    paths: ["launcher/**", ".github/workflows/launcher.yml", "rust-toolchain.toml"]
+  pull_request:
+    paths: ["launcher/**", ".github/workflows/launcher.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: launcher
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vireon-launcher
+          path: launcher/target/release/vireon.exe
