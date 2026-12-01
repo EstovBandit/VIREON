@@ -153,9 +153,20 @@ pub const EXPERIMENTS: &[Experiment] = &[
         switches: &[("VICTORY_WINDOWS_BAR_MB", "2048")],
         risk: Risk::Medium,
         what: "Copies of title memory outside buffers live once, in card memory the CPU writes through \
-               Resizable BAR: no system-memory side, no send. On by itself only on 16 GB cards; on a \
-               10-12 GB card it competes with textures. Needs Resizable BAR on.",
+               Resizable BAR. Needs GPU upload heaps (Windows 11 24H2 or later, Resizable BAR on): on Windows 10 \
+               it does nothing (the 2026-12-01 log: \"card memory the CPU maps supported=false\", 0 MB placed). \
+               On a 10-12 GB card it competes with textures.",
         source: "audit 3.6 U3; shadow.rs window_mapped_most (RTX 5080: lists 26 ms instead of 29)",
+    },
+    Experiment {
+        id: "screen_wait",
+        title: "Short screen-pass waits",
+        switches: &[("VICTORY_SCREEN_WAIT_MS", "250")],
+        risk: Risk::Medium,
+        what: "Full-screen passes wait at most 250 ms for their pipeline (instead of 10 s). The 2026-12-01 log \
+               had such waits up to 2,921 ms: multi-second hitches. A pass still being built is skipped for \
+               those frames, so lighting or post-processing can be missing briefly on first sight.",
+        source: "pipeline/make.rs screen_budget",
     },
     Experiment {
         id: "wc_bar",
@@ -163,17 +174,19 @@ pub const EXPERIMENTS: &[Experiment] = &[
         switches: &[("VICTORY_WC_BAR", "1")],
         risk: Risk::Medium,
         what: "Buffers the title only writes get one copy in card memory the CPU maps: no CPU side, no \
-               hashes, no compare. Removes the system-memory side of the 2-3 GB write-combined regions. \
-               Needs Resizable BAR. No in-game result recorded yet.",
+               hashes, no compare. Needs GPU upload heaps (Windows 11 24H2 or later, Resizable BAR on); on \
+               Windows 10 it does nothing. No in-game result recorded yet.",
         source: "audit 3.6 U3; shadow.rs (VICTORY_WC_BAR)",
     },
     Experiment {
         id: "levels_on_demand",
         title: "Texture levels on demand",
         switches: &[("VICTORY_LEVELS_ON_DEMAND", "1")],
-        risk: Risk::Medium,
-        what: "Streamed textures take card memory only for the mip levels the title holds: 2.2-3.0 GB \
-               less VRAM by the code's own count. Shipped off because foliage flickered (2026-11-28).",
+        risk: Risk::High,
+        what: "Streamed textures take card memory only for the mip levels the title holds (3 GB less VRAM at \
+               one point). Breaks textures today: in the 2026-12-01 log 1,041 uploads left a held level without \
+               memory and 298 were recorded again; foliage flickered in 2026-11-28 runs. Off until tile \
+               initialization follows submission order.",
         source: "audit 5.1; tiles.rs",
     },
     Experiment {
@@ -225,6 +238,53 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; audit 5.3 (texture.rs let_go_idle)",
     },
     Experiment {
+        id: "resident_later",
+        title: "Make memory resident without waiting",
+        switches: &[("VICTORY_RESIDENT_LATER", "1")],
+        risk: Risk::Medium,
+        what: "New card memory is paged in by the system in the background (EnqueueMakeResident); only what \
+               uses it waits. The 2026-12-01 log counted 14,000 waiting residency calls, 10.65 s in all.",
+        source: "host.rs (VICTORY_RESIDENT_LATER)",
+    },
+    Experiment {
+        id: "raymiss_keep",
+        title: "Lighting test: keep the reflections' miss pass",
+        switches: &[("VICTORY_RAYMISS_KEEP", "1")],
+        risk: Risk::Diagnostic,
+        what: "Runs the reflections' miss program the fork leaves out (it gives unresolved rays the sky's \
+               light: white grain on floors). For telling whether wrong lighting comes from that omission.",
+        source: "draw.rs (VICTORY_RAYMISS_KEEP)",
+    },
+    Experiment {
+        id: "streamline_present",
+        title: "Streamline's own present hook",
+        switches: &[("VICTORY_STREAMLINE_PRESENT", "1")],
+        risk: Risk::Low,
+        what: "With DLSS upscaling on and frame generation off: lets Streamline see each present. The \
+               2026-12-01 log warned \"presentCommon() was not observed\". Check the warning clears and memory \
+               stays flat on a long drive.",
+        source: "streamline.rs (present_hook)",
+    },
+    Experiment {
+        id: "shader_opt_445",
+        title: "Hair A/B: shader integer folds off",
+        switches: &[("VICTORY_SHADER_OPT", "445")],
+        risk: Risk::Diagnostic,
+        what: "Leaves out the translator's whole constant-and-identity pass. VIREON already drops the one \
+               fold upstream #4567 traced spiky hair to; this is the wider A/B if hair is still wrong. \
+               Builds every shader again (its own cache key).",
+        source: "upstream PR #4567; emit/bitcode/opt.rs",
+    },
+    Experiment {
+        id: "cap_free_blocks_off",
+        title: "Rollback: old texture cap accounting",
+        switches: &[("VICTORY_CAP_FREE_BLOCKS", "0")],
+        risk: Risk::Diagnostic,
+        what: "Puts back the accounting that counted free texture-block memory as other card memory and \
+               refused nearly every new texture (59,900 in 5 s in the 2026-12-01 log). Only to compare.",
+        source: "VIREON; resource.rs dynamic_texture_cap",
+    },
+    Experiment {
         id: "fetch_check",
         title: "Check copy-backs for torn reads",
         switches: &[("VICTORY_FETCH_CHECK", "1")],
@@ -267,9 +327,9 @@ impl Preset {
         match self {
             Preset::Shipped => "Exactly the fork's tested settings. The baseline every other run is compared with.",
             Preset::Steady => "Shipped + short pipeline waits + remembered shader refusals: aims at the long hitches first.",
-            Preset::Nexus => "Steady + narrow value waits + one-sided copies in CPU-mapped VRAM + texture levels \
-                              on demand + staging freed sooner. Fewest copies, least memory; needs Resizable BAR. \
-                              Watch for flicker.",
+            Preset::Nexus => "Steady + copy back only what changed + narrow value waits + settle without the \
+                              lock + staging freed sooner. Every fix aimed at the submitting thread; none \
+                              of the ones known to break textures.",
             Preset::Custom => "Pick experiments one by one below.",
         }
     }
@@ -278,7 +338,7 @@ impl Preset {
         match self {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
-            Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "windows_bar", "wc_bar", "levels_on_demand"],
+            Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
         }
     }
 }
@@ -533,9 +593,6 @@ impl Settings {
             if hw.ram_mb > 0 && hw.ram_mb < 31 * 1024 {
                 on.push("staging_idle".into());
             }
-            if hw.vram_mb >= 15 * 1024 {
-                on.push("wc_bar".into());
-            }
             self.custom = on;
         } else {
             self.preset = Preset::Shipped;
@@ -563,7 +620,7 @@ impl Settings {
         if hw.vram_mb > 0 {
             let v = gb(hw.vram_mb);
             r.push(if hw.vram_mb >= 15 * 1024 {
-                format!("{v:.0} GB video memory: copies the CPU only writes go to CPU-mapped VRAM (needs Resizable BAR).")
+                format!("{v:.0} GB video memory: room for the texture pool and the copies together.")
             } else if hw.vram_mb >= 7 * 1024 {
                 format!("{v:.0} GB video memory: copies stay partly in PC memory, so copy-back is your bottleneck; NEXUS-A matters most here.")
             } else {

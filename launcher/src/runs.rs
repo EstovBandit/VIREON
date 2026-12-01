@@ -69,6 +69,9 @@ pub struct Run {
     pub log: String,
     pub stats: Option<Stats>,
     pub note: String,
+    /// The per-frame CSV the runtime wrote (`VICTORY_BENCH_CSV`), if any.
+    #[serde(default)]
+    pub csv: String,
 }
 
 /// Seconds since 1970 of a leading `YYYY-MM-DDTHH:MM:SS(.fff)Z` stamp.
@@ -216,6 +219,53 @@ pub fn analyse(log: &str, skip: f64) -> Option<Stats> {
     })
 }
 
+/// Frames with fewer draws than this are menus and loading screens, not gameplay (the
+/// 2026-12-01 menu ran over 500 fps with four draws a frame).
+pub const GAMEPLAY_DRAWS: u64 = 500;
+
+/// The numbers of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws`, `VICTORY_BENCH_CSV`):
+/// exact percentiles of real presents, gameplay frames only, the first `skip` seconds left
+/// out. The frame-account line's preparing and card times come from `log`, if given.
+pub fn analyse_csv(csv: &str, skip: f64, log: Option<&str>) -> Option<Stats> {
+    let mut ms: Vec<f64> = Vec::new();
+    let mut seconds = 0.0;
+    for line in csv.lines().skip(1) {
+        let mut f = line.split(',');
+        let (_, elapsed, frame, draws) = (f.next()?, f.next()?, f.next()?, f.next()?);
+        let (Ok(elapsed), Ok(frame), Ok(draws)) = (elapsed.parse::<f64>(), frame.parse::<f64>(), draws.trim().parse::<u64>()) else {
+            continue;
+        };
+        if elapsed < skip * 1000.0 || draws < GAMEPLAY_DRAWS {
+            continue;
+        }
+        ms.push(frame);
+        seconds += frame / 1000.0;
+    }
+    if ms.len() < 2 || seconds <= 0.0 {
+        return None;
+    }
+    let frames = ms.len() as u64;
+    let over = |t: f64| ms.iter().filter(|&&x| x > t).count() as u64;
+    let (over_50, over_100) = (over(50.0), over(100.0));
+    let longest = ms.iter().copied().fold(0.0, f64::max);
+    ms.sort_by(f64::total_cmp);
+    let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
+    let account = log.and_then(|l| analyse(l, skip));
+    Some(Stats {
+        seconds,
+        frames,
+        avg_fps: frames as f64 / seconds,
+        median_ms: at(0.5),
+        p99_ms: at(0.99),
+        longest_ms: longest,
+        over_50,
+        over_100,
+        preparing_ms: account.as_ref().and_then(|a| a.preparing_ms),
+        gpu_ms: account.as_ref().and_then(|a| a.gpu_ms),
+        frame_ms: account.as_ref().and_then(|a| a.frame_ms),
+    })
+}
+
 /// `(b - a) / a` as a signed percentage, with whether the change is for the better.
 pub fn change(a: f64, b: f64, higher_is_better: bool) -> Option<(f64, bool)> {
     if a.abs() < 1e-9 {
@@ -252,6 +302,28 @@ mod tests {
         assert_eq!(warm.preparing_ms, Some(24.0));
         assert_eq!(warm.gpu_ms, Some(20.0));
         assert_eq!(warm.bound(), "CPU");
+    }
+
+    #[test]
+    fn the_frame_csv_gives_exact_gameplay_percentiles() {
+        let mut csv = String::from("frame,elapsed_ms,frame_ms,draws\n");
+        // A menu at 2 ms a frame with 4 draws, then gameplay at 33 ms with one 120 ms hitch.
+        let mut t = 0.0;
+        for i in 0..1000 {
+            t += 2.0;
+            csv.push_str(&format!("{i},{t:.3},2.000,4\n"));
+        }
+        for i in 0..300 {
+            let ms = if i == 150 { 120.0 } else { 33.0 };
+            t += ms;
+            csv.push_str(&format!("{},{t:.3},{ms:.3},4000\n", 1000 + i));
+        }
+        let st = analyse_csv(&csv, 0.0, None).unwrap();
+        assert_eq!(st.frames, 300);
+        assert_eq!((st.median_ms, st.over_50, st.over_100, st.longest_ms), (33.0, 1, 1, 120.0));
+        assert!((st.avg_fps - 300.0 / (299.0 * 0.033 + 0.12)).abs() < 1e-6);
+        // Leaving out the first 5 s keeps only later gameplay frames.
+        assert!(analyse_csv(&csv, 5.0, None).unwrap().frames < 300);
     }
 
     #[test]

@@ -5,16 +5,16 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Sense,
 
 pub struct C;
 impl C {
-    pub const BG: Color32 = Color32::from_rgb(0x0B, 0x0D, 0x12);
-    pub const PANEL: Color32 = Color32::from_rgb(0x10, 0x13, 0x1A);
-    pub const FIELD: Color32 = Color32::from_rgb(0x17, 0x1B, 0x24);
+    pub const BG: Color32 = Color32::from_rgb(0x0F, 0x10, 0x12);
+    pub const PANEL: Color32 = Color32::from_rgb(0x15, 0x16, 0x1A);
+    pub const FIELD: Color32 = Color32::from_rgb(0x1C, 0x1D, 0x23);
     pub const FIELD_HOVER: Color32 = Color32::from_rgb(0x1E, 0x23, 0x2E);
-    pub const LINE: Color32 = Color32::from_rgb(0x27, 0x2D, 0x3A);
+    pub const LINE: Color32 = Color32::from_rgb(0x2A, 0x2C, 0x35);
     pub const TEXT: Color32 = Color32::from_rgb(0xE8, 0xEB, 0xF2);
     pub const TEXT_SOFT: Color32 = Color32::from_rgb(0xB9, 0xC0, 0xCF);
     pub const DIM: Color32 = Color32::from_rgb(0x82, 0x8B, 0x9E);
-    pub const CYAN: Color32 = Color32::from_rgb(0x36, 0xD6, 0xF5);
-    pub const VIOLET: Color32 = Color32::from_rgb(0x8A, 0x5C, 0xF6);
+    pub const CYAN: Color32 = Color32::from_rgb(0x7E, 0x86, 0xF2);
+    pub const VIOLET: Color32 = Color32::from_rgb(0xA9, 0xAE, 0xF8);
     pub const GOOD: Color32 = Color32::from_rgb(0x3D, 0xDC, 0x97);
     pub const WARN: Color32 = Color32::from_rgb(0xFF, 0xB5, 0x47);
     pub const BAD: Color32 = Color32::from_rgb(0xFF, 0x5C, 0x7A);
@@ -36,7 +36,7 @@ pub fn apply(ctx: &egui::Context) {
     v.faint_bg_color = Color32::from_rgb(0x13, 0x17, 0x1F);
     v.override_text_color = Some(C::TEXT);
     v.hyperlink_color = C::CYAN;
-    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x36, 0xD6, 0xF5, 0x55);
+    v.selection.bg_fill = Color32::from_rgba_unmultiplied(0x7E, 0x86, 0xF2, 0x55);
     v.selection.stroke = Stroke::new(1.0_f32, C::CYAN);
     let r = CornerRadius::same(6);
     for w in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
@@ -69,21 +69,33 @@ pub fn body_frame() -> egui::Frame {
 /// they meet (one memory, two processors).
 pub fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(14), Color32::from_rgb(0x14, 0x18, 0x22));
-    // A two-tone edge: violet underneath, cyan over the top-left half.
-    p.rect_stroke(rect.shrink(1.0), CornerRadius::same(13), Stroke::new(2.0_f32, C::VIOLET), StrokeKind::Inside);
-    let c = rect.center();
-    let s = size / 58.0;
-    let left = pos2(c.x - 15.0 * s, c.y - 13.0 * s);
-    let right = pos2(c.x + 15.0 * s, c.y - 13.0 * s);
-    let bottom = pos2(c.x, c.y + 14.0 * s);
-    p.line_segment([left, bottom], Stroke::new(5.0 * s, C::CYAN));
-    p.line_segment([right, bottom], Stroke::new(5.0 * s, C::VIOLET));
-    p.circle_filled(bottom, 4.5 * s, C::TEXT);
-    p.circle_filled(left, 3.0 * s, C::CYAN);
-    p.circle_filled(right, 3.0 * s, C::VIOLET);
-    p.line_segment([pos2(c.x - 8.0 * s, c.y - 19.0 * s), pos2(c.x + 8.0 * s, c.y - 19.0 * s)], Stroke::new(1.5 * s, C::DIM));
+    paint_logo(ui.painter(), rect);
+}
+
+/// The VIREON mark in `rect`: a white V drawn as an outline (its arms and the notch
+/// between them), a small blue V in the notch's mouth, and a blue stroke inside the
+/// left arm running down to the point.
+pub fn paint_logo(p: &egui::Painter, rect: egui::Rect) {
+    let w = rect.width().min(rect.height());
+    let o = rect.center() - vec2(w, w) * 0.5;
+    let at = |x: f32, y: f32| o + vec2(x * w, y * w);
+    let line = (w * 0.045).max(1.5);
+    let white = Stroke::new(line, C::TEXT);
+    let outline = vec![at(0.04, 0.08), at(0.27, 0.08), at(0.5, 0.58), at(0.73, 0.08), at(0.96, 0.08), at(0.5, 0.94)];
+    p.add(egui::Shape::closed_line(outline, white));
+    let blue = Stroke::new(line * 1.15, C::CYAN);
+    p.add(egui::Shape::line(vec![at(0.42, 0.08), at(0.5, 0.25), at(0.58, 0.08)], blue));
+    p.line_segment([at(0.3, 0.6), at(0.47, 0.96)], blue);
+}
+
+/// "VIREON" set wide, as in the logo.
+pub fn wordmark(ui: &mut egui::Ui, size: f32) {
+    ui.label(RichText::new("VIREON").size(size).strong().color(C::TEXT).extra_letter_spacing(size * 0.28));
+}
+
+/// "NATIVE EXECUTION. VIRTUAL UNITY." set wide, as in the logo.
+pub fn tagline(ui: &mut egui::Ui, size: f32) {
+    ui.label(RichText::new("NATIVE EXECUTION. VIRTUAL UNITY.").size(size).color(C::DIM).extra_letter_spacing(size * 0.3));
 }
 
 /// The mark with a ring turning around it, for the loading screen (`t`: seconds).
@@ -100,9 +112,7 @@ pub fn loading_mark(ui: &mut egui::Ui, size: f32, t: f64) {
             (0..=24).map(|i| start + i as f32 / 24.0 * 1.6).map(|a| c + vec2(a.cos(), a.sin()) * r).collect();
         p.add(egui::Shape::line(points, Stroke::new(3.0_f32, colour)));
     }
-    let inner = egui::Rect::from_center_size(c, Vec2::splat(size * 0.56));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    logo(&mut child, size * 0.56);
+    paint_logo(p, egui::Rect::from_center_size(c, Vec2::splat(size * 0.5)));
 }
 
 /// A bar `width` wide: filled to `progress`, or a band sweeping across when it is not known.
@@ -180,7 +190,7 @@ pub fn card(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
 
 pub fn preset_card(ui: &mut egui::Ui, title: &str, blurb: &str, on: bool) -> egui::Response {
     let stroke = if on { Stroke::new(1.5_f32, C::CYAN) } else { Stroke::new(1.0_f32, C::LINE) };
-    let fill = if on { Color32::from_rgb(0x12, 0x1F, 0x29) } else { C::PANEL };
+    let fill = if on { Color32::from_rgb(0x1B, 0x1C, 0x2E) } else { C::PANEL };
     let inner = egui::Frame::new()
         .fill(fill)
         .stroke(stroke)
@@ -211,7 +221,7 @@ pub fn wide_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 
 pub fn accent_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).size(14.0).strong().color(C::TEXT))
-        .fill(Color32::from_rgb(0x1A, 0x2B, 0x38))
+        .fill(Color32::from_rgb(0x22, 0x24, 0x3A))
         .stroke(Stroke::new(1.0_f32, C::CYAN))
         .corner_radius(CornerRadius::same(6))
         .min_size(vec2(200.0, 34.0))

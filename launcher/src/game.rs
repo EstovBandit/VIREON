@@ -126,6 +126,7 @@ fn feed(status: &Arc<Mutex<Status>>, line: &str, repaint: &Option<egui::Context>
         return;
     }
     let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+    let mut wake = false;
     if let Some(l) = st.loading.as_mut() {
         match classify(&line) {
             Said::Stage(s) => {
@@ -137,6 +138,7 @@ fn feed(status: &Arc<Mutex<Status>>, line: &str, repaint: &Option<egui::Context>
             Said::FirstFrame => {
                 l.shown = true;
                 l.stage = "Running".into();
+                wake = true;
             }
             Said::Nothing => {}
         }
@@ -146,7 +148,10 @@ fn feed(status: &Arc<Mutex<Status>>, line: &str, repaint: &Option<egui::Context>
         l.lines.push_back(line);
     }
     drop(st);
-    if let Some(ctx) = repaint {
+    // Only the hand-over to the game wakes the window now: the loading screen
+    // repaints on its own clock, and a minimised launcher once a second, so a
+    // busy runtime's output costs no repaint per line.
+    if wake && let Some(ctx) = repaint {
         ctx.request_repaint();
     }
 }
@@ -254,6 +259,11 @@ pub fn start(
     let mut game = Command::new(&runtime);
     game.args(s.args()).current_dir(s.game_dir.trim());
     env(&mut game);
+    // Every present of the run, for exact percentiles (`VICTORY_BENCH_CSV`; the runtime
+    // never overwrites a file, so each start has its own).
+    let csv = crate::own_dir().join("frames").join(format!("run-{}-{}.csv", crate::now(), std::process::id()));
+    let _ = std::fs::create_dir_all(csv.parent().unwrap_or(Path::new(".")));
+    game.env("VICTORY_BENCH_CSV", &csv);
     let priority = s.priority.creation_flag();
     let started = crate::now();
     let mut run = Run {
@@ -266,6 +276,7 @@ pub fn start(
         log: String::new(),
         stats: None,
         note: String::new(),
+        csv: csv.to_string_lossy().into_owned(),
     };
     let skip = s.skip_seconds;
     {
@@ -290,6 +301,9 @@ pub fn start(
             if let Some(log) = named.filter(|p| p.is_file()).or_else(|| home.as_deref().and_then(|h| crate::newest_log(h, started))) {
                 run.stats = crate::read_stats(&log, skip);
                 run.log = log.to_string_lossy().into_owned();
+            }
+            if let Some(st) = crate::read_csv_stats(&run.csv, &run.log, skip) {
+                run.stats = Some(st);
             }
             run.note = match (&code, &run.stats) {
                 (Ok(Some(0)), Some(_)) => String::new(),

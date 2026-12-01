@@ -96,6 +96,13 @@ fn newest_log(home: &Path, since: u64) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
+/// A run's numbers from its per-frame CSV, with the log's frame-account lines beside them.
+fn read_csv_stats(csv: &str, log: &str, skip: u32) -> Option<Stats> {
+    let text = std::fs::read_to_string(csv).ok()?;
+    let log = std::fs::read(log).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    runs::analyse_csv(&text, f64::from(skip), log.as_deref())
+}
+
 fn read_stats(log: &Path, skip: u32) -> Option<Stats> {
     let bytes = std::fs::read(log).ok()?;
     runs::analyse(&String::from_utf8_lossy(&bytes), f64::from(skip))
@@ -229,9 +236,9 @@ impl App {
             theme::logo(ui, 58.0);
             ui.add_space(10.0);
             ui.vertical(|ui| {
-                ui.add_space(4.0);
-                ui.label(RichText::new("VIREON").size(34.0).strong().color(C::TEXT));
-                ui.label(RichText::new("Native execution. Virtual unity.").size(13.0).color(C::CYAN));
+                ui.add_space(6.0);
+                theme::wordmark(ui, 30.0);
+                theme::tagline(ui, 10.5);
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let running = self.status.lock().unwrap_or_else(|e| e.into_inner()).running;
@@ -282,8 +289,9 @@ impl App {
             ui.add_space((ui.available_height() * 0.16).max(24.0));
             theme::loading_mark(ui, 110.0, t);
             ui.add_space(14.0);
-            ui.label(RichText::new("VIREON").size(40.0).strong().color(C::TEXT));
-            ui.label(RichText::new("Native execution. Virtual unity.").size(13.0).color(C::DIM));
+            theme::wordmark(ui, 40.0);
+            ui.add_space(2.0);
+            theme::tagline(ui, 12.0);
             ui.add_space(28.0);
             ui.label(RichText::new(&l.stage).size(18.0).color(C::CYAN));
             ui.add_space(10.0);
@@ -641,6 +649,9 @@ impl App {
                     if !r.log.is_empty() {
                         r.stats = read_stats(Path::new(&r.log), self.s.skip_seconds);
                     }
+                    if let Some(st) = read_csv_stats(&r.csv, &r.log, self.s.skip_seconds) {
+                        r.stats = Some(st);
+                    }
                 }
                 save("runs.json", &self.runs);
             }
@@ -668,6 +679,7 @@ impl App {
                             log: path.to_string_lossy().into_owned(),
                             stats: Some(stats),
                             note: String::new(),
+                            csv: String::new(),
                         });
                         save("runs.json", &self.runs);
                         self.say("Log added.", true);
@@ -891,7 +903,7 @@ impl eframe::App for App {
             // The loading screen, until the game shows its first frame.
             Some(l) if !l.shown => {
                 self.minimised = false;
-                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
                 egui::CentralPanel::default().frame(theme::body_frame()).show(ctx, |ui| self.loading_view(ui, l));
                 return;
             }
