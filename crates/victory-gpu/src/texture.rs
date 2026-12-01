@@ -894,7 +894,23 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// texture makes a staging buffer anew, detiles and uploads once more.
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let_go_staging(crate::host::ram_idle_ms(crate::residency::headroom()));
+    let_go_staging(staging_idle_ms().unwrap_or_else(|| crate::host::ram_idle_ms(crate::residency::headroom())));
+}
+
+/// `VICTORY_STAGING_IDLE_MS=<ms>` (VIREON; unset by default): how long a
+/// texture's staging buffer may go unused before it is let go, in place of
+/// the time the PC's free memory gives (2 to 10 s, 300 s on a PC with room,
+/// [`crate::host::ram_idle_ms`]). Staging was 2.1 to 5.2 GB of system memory
+/// in long runs (audit 5.3); a short time trades that for uploading a
+/// texture again when it comes back into view. Still at least
+/// `IDLE_FRAMES` frames, and never while a list holds it.
+fn staging_idle_ms() -> Option<u64> {
+    static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| {
+        let ms = std::env::var("VICTORY_STAGING_IDLE_MS").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(ms, "texture staging buffers unused this long are let go (VICTORY_STAGING_IDLE_MS)");
+        Some(ms)
+    })
 }
 
 /// [`let_go_idle`] with the idle time given; how many went and their bytes.

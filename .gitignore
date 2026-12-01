@@ -89,3 +89,6 @@ Thumbs.db
 
 # The VIREON launcher is a workspace of its own, with its own build folder.
 /launcher/target/
+
+# What build.sh puts together.
+/dist/

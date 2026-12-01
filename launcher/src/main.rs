@@ -456,8 +456,8 @@ impl App {
         theme::section(ui, "PRESET");
         ui.label(
             RichText::new(
-                "Every switch below already exists in the runtime and is off in its shipped settings. A preset turns a \
-                 tested set on; play the same route with each and compare them on the RUNS tab.",
+                "Every switch below is off in the runtime's shipped settings; those marked VIREON are new in this fork and \
+                 not yet run in the game. Play the same route with each preset and compare them on the RUNS tab.",
             )
             .color(C::DIM)
             .size(12.0),

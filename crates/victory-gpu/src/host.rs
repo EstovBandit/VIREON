@@ -6438,8 +6438,42 @@ pub(crate) fn late_met(wait: &crate::list::ValueWait) -> bool {
     if let Some(met) = late_met_known(wait) {
         return met;
     }
+    if value_wait_narrow() && relay() {
+        // Only until no flight still in the air may write the value's bytes:
+        // the others cannot change what memory answers (audit 4.3, item 3).
+        let (address, bytes) = wait.place();
+        relay_wait(WHY_VALUE, |line| wait.met() || !value_pending(line, address, address + bytes));
+        return wait.met();
+    }
     settle_now(WHY_VALUE);
     wait.met()
+}
+
+/// `VICTORY_VALUE_WAIT_NARROW=1` (VIREON; off by default), with [`relay`]: a
+/// queue's wait for a memory value that the flights in the air may meet waits
+/// only for the flights that may write the value's bytes (their shaders'
+/// declared writes, or a bottom-of-pipe write there), not for every flight,
+/// as reads of title memory already do. [`late_met_known`] decides from the
+/// same `written` ranges that a value nothing in the air touches is not met,
+/// so this trusts nothing it did not.
+fn value_wait_narrow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_VALUE_WAIT_NARROW").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("waits for a memory value wait only for the flights that may write it (VICTORY_VALUE_WAIT_NARROW=1)");
+        }
+        on
+    })
+}
+
+/// Whether a flight in the air, or one being landed, may still write
+/// `[from, to)`: its shaders' declared writes, or a bottom-of-pipe write.
+fn value_pending(line: &Line, from: usize, to: usize) -> bool {
+    let overlaps = |at: usize, n: usize| at < to && from < at + n;
+    touches(&line.written, from, to)
+        || line.in_hand.iter().any(|(at, _, n)| overlaps(*at, *n))
+        || line.line.iter().any(|item| matches!(item, Late::Write(at, _, n) if overlaps(*at, *n)))
 }
 
 /// [`late_met`] without a wait for the card; `None`: it has to be waited for.

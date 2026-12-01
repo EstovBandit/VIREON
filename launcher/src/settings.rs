@@ -114,10 +114,10 @@ impl Risk {
     }
 }
 
-/// One memory or pacing experiment: switches the runtime already has, off in its shipped
-/// settings. Each names the section of `docs/unified-memory-audit.md` (or the source) that
-/// says what it does and what is known about it. None of these is new runtime behaviour;
-/// the launcher only makes them easy to turn on and to measure against each other.
+/// One memory or pacing experiment: runtime switches, off in its shipped settings. Each names
+/// the section of `docs/unified-memory-audit.md` (or the source) that says what it does and
+/// what is known about it. Those marked VIREON are new in this fork and not yet run in the
+/// game; the rest already existed upstream.
 pub struct Experiment {
     pub id: &'static str,
     pub title: &'static str,
@@ -176,6 +176,35 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "audit 4.2 (queue/behind.rs)",
     },
     Experiment {
+        id: "cache_refusals",
+        title: "Remember refused shaders",
+        switches: &[("VICTORY_CACHE_REFUSALS", "1")],
+        risk: Risk::Low,
+        what: "A shader the translator cannot translate is noted in the shader cache, so later starts don't run \
+               it through the whole retry cascade again. A new translator or setting asks again; CLEAR SHADER \
+               CACHE in F1 forgets them.",
+        source: "VIREON; audit 7.2 cause 4 (shader_cache.rs)",
+    },
+    Experiment {
+        id: "value_wait_narrow",
+        title: "Narrow memory-value waits",
+        switches: &[("VICTORY_VALUE_WAIT_NARROW", "1")],
+        risk: Risk::Medium,
+        what: "When the title's GPU work waits for a value in memory, wait only for the submissions in the air \
+               that may write it, not for all of them. Aims at the submitting thread's stalls. New in VIREON, \
+               not yet run in the game.",
+        source: "VIREON; audit 4.3 item 3 (host.rs late_met)",
+    },
+    Experiment {
+        id: "staging_idle",
+        title: "Release texture staging sooner (RAM)",
+        switches: &[("VICTORY_STAGING_IDLE_MS", "3000")],
+        risk: Risk::Low,
+        what: "Texture staging copies unused for 3 s are freed (otherwise 2-10 s, or 300 s on a PC with room). \
+               Staging held 2.1-5.2 GB in long runs; costs a re-upload when a texture comes back into view.",
+        source: "VIREON; audit 5.3 (texture.rs let_go_idle)",
+    },
+    Experiment {
         id: "fetch_check",
         title: "Check copy-backs for torn reads",
         switches: &[("VICTORY_FETCH_CHECK", "1")],
@@ -217,9 +246,10 @@ impl Preset {
     pub fn blurb(self) -> &'static str {
         match self {
             Preset::Shipped => "Exactly the fork's tested settings. The baseline every other run is compared with.",
-            Preset::Steady => "Shipped + short pipeline waits: aims at the long hitches first.",
-            Preset::Nexus => "Steady + one-sided copies in CPU-mapped VRAM + texture levels on demand. \
-                              Fewest copies, least memory; needs Resizable BAR. Watch for flicker.",
+            Preset::Steady => "Shipped + short pipeline waits + remembered shader refusals: aims at the long hitches first.",
+            Preset::Nexus => "Steady + narrow value waits + one-sided copies in CPU-mapped VRAM + texture levels \
+                              on demand + staging freed sooner. Fewest copies, least memory; needs Resizable BAR. \
+                              Watch for flicker.",
             Preset::Custom => "Pick experiments one by one below.",
         }
     }
@@ -227,8 +257,8 @@ impl Preset {
     pub fn experiments(self) -> &'static [&'static str] {
         match self {
             Preset::Shipped | Preset::Custom => &[],
-            Preset::Steady => &["pipeline_wait"],
-            Preset::Nexus => &["pipeline_wait", "windows_bar", "wc_bar", "levels_on_demand"],
+            Preset::Steady => &["pipeline_wait", "cache_refusals"],
+            Preset::Nexus => &["pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "windows_bar", "wc_bar", "levels_on_demand"],
         }
     }
 }
@@ -466,7 +496,10 @@ mod tests {
             extra: "VICTORY_PIPELINE_WAIT_MS=33\n# note\nnot a switch\nvictory_lower=1\n".into(),
             ..Settings::default()
         };
-        assert_eq!(s.switches(), vec![("VICTORY_PIPELINE_WAIT_MS".to_owned(), "33".to_owned())]);
+        assert_eq!(
+            s.switches(),
+            vec![("VICTORY_CACHE_REFUSALS".to_owned(), "1".to_owned()), ("VICTORY_PIPELINE_WAIT_MS".to_owned(), "33".to_owned())]
+        );
         assert_eq!(s.bad_extra_lines(), vec!["not a switch".to_owned(), "victory_lower=1".to_owned()]);
     }
 

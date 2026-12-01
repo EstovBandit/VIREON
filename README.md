@@ -17,6 +17,10 @@ upstream README and still applies. VIREON adds:
   continuing the work with Claude Code on a Windows PC
   ([`docs/vireon/CLAUDE_PROMPT.md`](docs/vireon/CLAUDE_PROMPT.md)).
 
+**Build:** run `./build.sh` in Git Bash (or double-click `Build-VIREON.cmd`). It builds
+`victory.exe` and `vireon.exe` into `dist/VIREON/`. `./build.sh --test` runs the checks
+first.
+
 This repository contains no game files. You need your own dump of the title.
 
 ---

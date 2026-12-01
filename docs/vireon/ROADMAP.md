@@ -53,6 +53,32 @@ The useful core of the earlier proposals survives as three things: **move less**
 **move only what is read** (NEXUS-B), and **prepare once, not six times** (PULSE). The rest
 already exists in this tree or was refuted by measurement.
 
+## 2b. Your ideas: what is in the code now
+
+Status as of this commit. **In the runtime** means code in `victory.exe` behind a switch
+that is off by default; the launcher's MEMORY tab turns it on. Nothing new has been run in
+the game yet.
+
+| Idea | Status |
+|---|---|
+| Fetch only what changed (4 KiB, not 64 KiB) | **Library only** (`vireon_nexus::subpiece`, tested). Not wired: needs the GPU compare shader changed and checked on a GPU (Phase 1) |
+| Owed bytes / land only what is read / dead-transfer elimination | **Library only** (`vireon_nexus::ledger`, tested against a reference memory). Not wired: needs the read watch first (Phase 0, 2) |
+| Read classes with hysteresis, protection in runs | **Library only** (`ledger::ReadStats`, `Ledger::protection`) |
+| Wait only for the GPU work that matters | **In the runtime** for memory-value waits: `VICTORY_VALUE_WAIT_NARROW=1` (`host.rs` `late_met`) |
+| Fewer compile hitches | **In the runtime**: refused shaders remembered, `VICTORY_CACHE_REFUSALS=1` (`shader_cache.rs`); shorter pipeline waits were already there (`VICTORY_PIPELINE_WAIT_MS`) |
+| Less RAM from texture staging | **In the runtime**: `VICTORY_STAGING_IDLE_MS=<ms>` (`texture.rs`) |
+| CPU-mapped VRAM (ReBAR) single copies | Already upstream: `VICTORY_WINDOWS_BAR_MB`, `VICTORY_WC_BAR` (launcher) |
+| Sparse texture residency | Already upstream: `VICTORY_LEVELS_ON_DEMAND` (launcher; flicker known) |
+| Async submission, soft mappings, GPU-side forwarding | Already upstream and on |
+| Torn read-back detection | Already upstream: `VICTORY_FETCH_CHECK` (launcher, diagnostic); immutable snapshots not built |
+| Per-list submission summaries (the "compiled coherence plan") | Not built (Phase 4, item 1) |
+| Per-draw descriptor/bind repeat filtering | Partly upstream (`VICTORY_TABLE_SAME`); rest not built (Phase 4) |
+| Title told its own memory use | Not built: needs a count of the title's own commit (Phase 5) |
+| Residency priorities | Already upstream for some resources (`host.rs` `SetResidencyPriority`); render-target room test not built |
+| Present on the frame clock | Not built (Phase 6) |
+| Canonical reserved-buffer backing of all memory | Rejected: tile mappings into title-memory heaps remove the device (`inplace.rs`) |
+| A/B testing loop | **Built**: launcher RUNS & COMPARE |
+
 ## 3. The plan
 
 Each step goes behind a switch that stays off until a run measures it, in the fork's own style.

@@ -440,6 +440,17 @@ fn cached(
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    cached_as(cache, build, container, translate, cache_refusals())
+}
+
+/// [`cached`], with refusals kept or not.
+fn cached_as(
+    cache: &Cache,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    keep_refusals: bool,
+) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
     let mut converter = Translate {
         translate,
@@ -462,6 +473,16 @@ fn cached(
         }
     }
 
+    // A program this translator refused before is refused again at once
+    // (`VICTORY_CACHE_REFUSALS=1`), not run through the translator again.
+    let refused = path.with_extension("refused");
+    if keep_refusals
+        && let Ok(why) = std::fs::read_to_string(&refused)
+    {
+        HITS.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(entry = %entry_name(&refused), "shader refused before; not translated again");
+        return Err(why);
+    }
     let published = cache.convert_and_store(&key, &converter, &input);
     if let Some(shader) = converter.produced.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
         MISSES.fetch_add(1, Ordering::Relaxed);
@@ -471,7 +492,23 @@ fn cached(
         }
         return Ok(shader);
     }
-    Err(format!("{:#}", published.expect_err("successful conversion retains its shader")))
+    let why = format!("{:#}", published.expect_err("successful conversion retains its shader"));
+    // Nothing produced: the translator refused the program. The key holds the
+    // translator's fingerprint and the settings it reads, so a new
+    // translator or setting asks again; CLEAR SHADER CACHE removes these too.
+    if keep_refusals {
+        let _ = std::fs::create_dir_all(refused.parent().unwrap_or(std::path::Path::new(".")));
+        let _ = std::fs::write(&refused, &why);
+    }
+    Err(why)
+}
+
+/// `VICTORY_CACHE_REFUSALS=1` (VIREON; off by default): the translator's
+/// refusals are kept in the cache beside its translations (audit 7.2, cause
+/// 4: a refused program went through the whole retry cascade at every start).
+fn cache_refusals() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CACHE_REFUSALS").is_some_and(|v| v == "1"))
 }
 
 /// An entry's name without the folders above it (they are the user's).
@@ -790,6 +827,28 @@ mod tests {
         }
         assert_eq!(outputs, [1, 0, 2, 0, 1]);
         assert_eq!(runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_refusal_is_kept_beside_the_translations_when_asked() {
+        for keep in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = Cache::open(dir.path()).unwrap();
+            let runs = AtomicU64::new(0);
+            let build = [3u8; 32];
+            let refuse = |_: &[u8]| {
+                runs.fetch_add(1, Ordering::Relaxed);
+                Err::<HostShader, String>("unsupported: a synthetic refusal".to_owned())
+            };
+            for _ in 0..3 {
+                let why = cached_as(&cache, &build, b"refused program", refuse, keep).unwrap_err();
+                assert!(why.contains("synthetic refusal"), "{why}");
+            }
+            assert_eq!(runs.load(Ordering::Relaxed), if keep { 1 } else { 3 });
+            // Another translator (another build) asks again.
+            let _ = cached_as(&cache, &[4u8; 32], b"refused program", refuse, keep);
+            assert_eq!(runs.load(Ordering::Relaxed), if keep { 2 } else { 4 });
+        }
     }
 
     #[test]
