@@ -86,6 +86,44 @@ pub fn logo(ui: &mut egui::Ui, size: f32) {
     p.line_segment([pos2(c.x - 8.0 * s, c.y - 19.0 * s), pos2(c.x + 8.0 * s, c.y - 19.0 * s)], Stroke::new(1.5 * s, C::DIM));
 }
 
+/// The mark with a ring turning around it, for the loading screen (`t`: seconds).
+pub fn loading_mark(ui: &mut egui::Ui, size: f32, t: f64) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let c = rect.center();
+    let p = ui.painter();
+    let r = size * 0.5 - 3.0;
+    p.circle_stroke(c, r, Stroke::new(2.0_f32, C::LINE));
+    // Two arcs, cyan and violet, a half turn apart.
+    for (offset, colour) in [(0.0_f32, C::CYAN), (std::f32::consts::PI, C::VIOLET)] {
+        let start = t as f32 * 2.4 + offset;
+        let points: Vec<egui::Pos2> =
+            (0..=24).map(|i| start + i as f32 / 24.0 * 1.6).map(|a| c + vec2(a.cos(), a.sin()) * r).collect();
+        p.add(egui::Shape::line(points, Stroke::new(3.0_f32, colour)));
+    }
+    let inner = egui::Rect::from_center_size(c, Vec2::splat(size * 0.56));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    logo(&mut child, size * 0.56);
+}
+
+/// A bar `width` wide: filled to `progress`, or a band sweeping across when it is not known.
+pub fn progress_bar(ui: &mut egui::Ui, width: f32, progress: Option<f32>, t: f64) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 8.0), Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(4), C::FIELD);
+    let fill = |a: f32, b: f32| egui::Rect::from_min_max(egui::pos2(rect.left() + a * width, rect.top()), egui::pos2(rect.left() + b * width, rect.bottom()));
+    match progress {
+        Some(f) => {
+            let f = f.clamp(0.0, 1.0);
+            p.rect_filled(fill(0.0, f * 0.5), CornerRadius::same(4), C::CYAN);
+            p.rect_filled(fill(f * 0.5, f), CornerRadius::same(4), C::VIOLET);
+        }
+        None => {
+            let x = ((t * 0.6).fract() as f32) * 1.3 - 0.3;
+            p.rect_filled(fill(x.max(0.0), (x + 0.3).min(1.0)), CornerRadius::same(4), C::CYAN);
+        }
+    }
+}
+
 pub fn accent_rule(ui: &mut egui::Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(w, 2.0), Sense::hover());

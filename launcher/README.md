@@ -39,7 +39,15 @@ Put `vireon.exe` beside `victory.exe`, or anywhere and choose the runtime on the
 - **ADVANCED**: every setting and every experiment one by one, the presets, further
   `VICTORY_NAME=value` lines and the exact command line.
 
-`vireon --play` starts the game with the saved settings without opening the window. The
-*Desktop shortcut* button makes two shortcuts: "VIREON" and "VIREON Play".
+**No console window.** VIREON starts `victory.exe` without its console and shows a loading
+screen instead. It shows the stage (downloading DLSS or FSR files when the settings need
+them, building shaders on a new version's first start, starting the game), a progress bar
+and the elapsed time. The runtime's output is under *Details*. At the game's first frame the
+launcher minimises itself; when the game closes it comes back with the run's results.
+Restarts made from the in-game F1 menu still open a PowerShell window of their own.
+
+`vireon --start` opens the launcher and starts the game at once. The *Desktop shortcut*
+button makes two shortcuts: "VIREON" and "VIREON Play" (which uses `--start`).
+`vireon --play` starts the game with no window at all.
 
 Settings and history are kept in `%LOCALAPPDATA%\vireon`.

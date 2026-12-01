@@ -7,11 +7,12 @@
 //! only file outside its own folder it writes is the F1 menu's `victory-settings.txt`, the
 //! keys the menu itself would write, and only with "Launcher overrides F1 menu" on.
 //!
-//! `vireon --play` starts the title with the saved settings without opening the window
-//! (what the desktop shortcut "VIREON Play" does).
+//! `vireon --start` opens the window and starts the title with the saved settings at once
+//! (the desktop shortcut "VIREON Play"); `vireon --play` starts it without a window at all.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod game;
 mod hardware;
 mod runs;
 mod settings;
@@ -23,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, RichText};
 
+use game::Status;
 use runs::{Run, Stats};
 use settings::{Console, EXPERIMENTS, Preset, Priority, Res, Settings};
 use theme::C;
@@ -114,86 +116,6 @@ fn when(secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", rest / 3600, rest % 3600 / 60)
 }
 
-#[derive(Default)]
-struct Status {
-    running: Option<(u32, u64)>,
-    finished: Vec<Run>,
-    error: Option<String>,
-}
-
-/// Writes the menu keys, starts `victory.exe`, and on its exit reads the log into a [`Run`].
-fn start(s: &Settings, status: Arc<Mutex<Status>>, repaint: Option<egui::Context>) -> Result<u32, String> {
-    let runtime = find_runtime(s).ok_or("victory.exe not found")?;
-    let problems = s.problems(Some(&runtime));
-    if let Some(p) = problems.first() {
-        return Err(p.clone());
-    }
-    let home = victory_home(s);
-    if s.override_menu
-        && let Some(home) = &home
-    {
-        let file = home.join("victory-settings.txt");
-        let text = std::fs::read_to_string(&file).unwrap_or_default();
-        let _ = std::fs::create_dir_all(home);
-        std::fs::write(&file, settings::merge_menu(&text, &s.menu_keys()))
-            .map_err(|e| format!("writing {}: {e}", file.display()))?;
-    }
-    let mut cmd = std::process::Command::new(&runtime);
-    cmd.args(s.args()).current_dir(s.game_dir.trim());
-    if !s.home.trim().is_empty() {
-        cmd.env("VICTORY_HOME", s.home.trim());
-    }
-    if !s.cache_dir.trim().is_empty() {
-        cmd.env("VICTORY_CACHE_DIR", s.cache_dir.trim());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-        cmd.creation_flags(s.priority.creation_flag() | CREATE_NEW_CONSOLE);
-    }
-    let mut child = cmd.spawn().map_err(|e| format!("starting {}: {e}", runtime.display()))?;
-    let pid = child.id();
-    let started = now();
-    status.lock().unwrap_or_else(|e| e.into_inner()).running = Some((pid, started));
-    let mut run = Run {
-        started,
-        label: s.run_label.trim().to_owned(),
-        preset: s.preset.label().to_owned(),
-        summary: s.summary(),
-        switches: s.switches().into_iter().map(|(k, v)| format!("{k}={v}")).collect(),
-        framegen: (2..=6).contains(&s.framegen),
-        log: String::new(),
-        stats: None,
-        note: String::new(),
-    };
-    let skip = s.skip_seconds;
-    std::thread::Builder::new()
-        .name("vireon-watch".into())
-        .spawn(move || {
-            let code = child.wait().ok().and_then(|c| c.code());
-            if let Some(log) = home.as_deref().and_then(|h| newest_log(h, started)) {
-                run.stats = read_stats(&log, skip);
-                run.log = log.to_string_lossy().into_owned();
-            }
-            run.note = match (code, &run.stats) {
-                (Some(0), Some(_)) => String::new(),
-                (Some(0), None) => "no frame lines (too short, or all inside the skipped start)".into(),
-                (Some(c), _) => format!("exit code {c:#x}"),
-                (None, _) => "ended without an exit code".into(),
-            };
-            let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-            st.running = None;
-            st.finished.push(run);
-            drop(st);
-            if let Some(ctx) = repaint {
-                ctx.request_repaint();
-            }
-        })
-        .map_err(|e| e.to_string())?;
-    Ok(pid)
-}
-
 #[cfg(windows)]
 fn make_shortcuts() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -201,7 +123,7 @@ fn make_shortcuts() -> Result<(), String> {
     let q = |p: &Path| p.to_string_lossy().replace('\'', "''");
     let script = format!(
         "$d=[Environment]::GetFolderPath('Desktop'); $w=New-Object -ComObject WScript.Shell; \
-         foreach($n in @(@('VIREON',''),@('VIREON Play','--play'))){{ $s=$w.CreateShortcut((Join-Path $d ($n[0]+'.lnk'))); \
+         foreach($n in @(@('VIREON',''),@('VIREON Play','--start'))){{ $s=$w.CreateShortcut((Join-Path $d ($n[0]+'.lnk'))); \
          $s.TargetPath='{exe}'; $s.Arguments=$n[1]; $s.WorkingDirectory='{dir}'; $s.Save() }}",
         exe = q(&exe),
         dir = q(dir)
@@ -261,6 +183,9 @@ struct App {
     message: Option<(String, bool)>,
     compare: (Option<usize>, Option<usize>),
     log_path: String,
+    /// The launcher minimised itself while the game runs.
+    minimised: bool,
+    start_now: bool,
 }
 
 impl App {
@@ -290,6 +215,8 @@ impl App {
             message: None,
             compare: (None, None),
             log_path: String::new(),
+            minimised: false,
+            start_now: std::env::args().any(|a| a == "--start"),
         }
     }
 
@@ -336,6 +263,58 @@ impl App {
                     self.tab = tab;
                 }
             }
+        });
+    }
+
+    /// The loading screen: the runtime's stage and progress, read from its output.
+    fn loading_view(&mut self, ui: &mut egui::Ui, l: &game::Loading) {
+        const TIPS: [&str; 6] = [
+            "The first start of a new version builds every shader once. Later starts are quick.",
+            "Memory boost copies back only the 4 KiB that changed, not the 64 KiB around it.",
+            "Press F1 in game for the settings menu.",
+            "After you quit, RESULTS shows this run's real frame rate and stutters.",
+            "Judge speed with frame generation off: it adds shown frames, not real ones.",
+            "Max FPS uses the Series S profile: the lightest picture the game knows.",
+        ];
+        let t = ui.input(|i| i.time);
+        let elapsed = l.since.elapsed().as_secs();
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.16).max(24.0));
+            theme::loading_mark(ui, 110.0, t);
+            ui.add_space(14.0);
+            ui.label(RichText::new("VIREON").size(40.0).strong().color(C::TEXT));
+            ui.label(RichText::new("Native execution. Virtual unity.").size(13.0).color(C::DIM));
+            ui.add_space(28.0);
+            ui.label(RichText::new(&l.stage).size(18.0).color(C::CYAN));
+            ui.add_space(10.0);
+            theme::progress_bar(ui, 440.0, l.progress, t);
+            ui.add_space(6.0);
+            let pct = l.progress.map_or(String::new(), |p| format!("{:.0}%  ·  ", p * 100.0));
+            ui.label(RichText::new(format!("{pct}{}:{:02}", elapsed / 60, elapsed % 60)).size(12.0).color(C::DIM));
+            ui.add_space(26.0);
+            let tip = TIPS[(elapsed / 8) as usize % TIPS.len()];
+            ui.label(RichText::new(tip).size(13.0).color(C::TEXT_SOFT));
+            ui.add_space(20.0);
+            ui.horizontal(|ui| {
+                let w = 2.0 * 110.0 + 8.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                if theme::wide_button(ui, "Stop").clicked() {
+                    game::stop(&self.status);
+                }
+                if theme::wide_button(ui, "Logs").clicked()
+                    && let Some(h) = victory_home(&self.s)
+                {
+                    open_folder(&h.join("logs"));
+                }
+            });
+        });
+        ui.add_space(12.0);
+        egui::CollapsingHeader::new(RichText::new("Details").size(12.0).color(C::DIM)).show(ui, |ui| {
+            egui::ScrollArea::vertical().max_height(180.0).stick_to_bottom(true).show(ui, |ui| {
+                for line in l.lines.iter().rev().take(60).rev() {
+                    ui.label(RichText::new(line).monospace().size(11.0).color(C::DIM));
+                }
+            });
         });
     }
 
@@ -852,13 +831,13 @@ impl App {
         }
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let running = self.status.lock().unwrap_or_else(|e| e.into_inner()).running.is_some();
+            let running = self.status.lock().unwrap_or_else(|e| e.into_inner()).busy;
             let play = ui.add_enabled(problems.is_empty() && !running, theme::play_button(if running { "RUNNING" } else { "PLAY" }));
             if play.clicked() {
-                match start(&self.s, self.status.clone(), Some(ctx.clone())) {
-                    Ok(pid) => {
+                match game::start(&self.s, &self.hw, self.status.clone(), Some(ctx.clone())) {
+                    Ok(()) => {
                         save("launcher.json", &self.s);
-                        self.say(format!("Started (pid {pid}). Its numbers appear on RESULTS when the game closes."), true);
+                        self.message = None;
                     }
                     Err(e) => self.say(e, false),
                 }
@@ -886,6 +865,12 @@ impl App {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `--start`: the game at once, with the loading screen (the "VIREON Play" shortcut).
+        if std::mem::take(&mut self.start_now)
+            && let Err(e) = game::start(&self.s, &self.hw, self.status.clone(), Some(ctx.clone()))
+        {
+            self.say(e, false);
+        }
         {
             let mut st = self.status.lock().unwrap_or_else(|e| e.into_inner());
             if !st.finished.is_empty() {
@@ -901,8 +886,30 @@ impl eframe::App for App {
                 self.say(e, false);
             }
         }
-        if self.status.lock().unwrap_or_else(|e| e.into_inner()).running.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let loading = self.status.lock().unwrap_or_else(|e| e.into_inner()).loading.clone();
+        match &loading {
+            // The loading screen, until the game shows its first frame.
+            Some(l) if !l.shown => {
+                self.minimised = false;
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+                egui::CentralPanel::default().frame(theme::body_frame()).show(ctx, |ui| self.loading_view(ui, l));
+                return;
+            }
+            // The game has its window: out of the way until it ends.
+            Some(_) => {
+                if !self.minimised {
+                    self.minimised = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            }
+            None => {
+                if self.minimised {
+                    self.minimised = false;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
         }
         egui::TopBottomPanel::top("head").frame(theme::panel_frame(16, 14)).show(ctx, |ui| self.header(ui));
         egui::TopBottomPanel::bottom("foot").frame(theme::panel_frame(16, 12)).show(ctx, |ui| self.bottom(ui, ctx));
@@ -939,18 +946,18 @@ impl eframe::App for App {
 fn headless_play() -> std::process::ExitCode {
     let s: Settings = load("launcher.json");
     let status: Arc<Mutex<Status>> = Arc::default();
-    if let Err(e) = start(&s, status.clone(), None) {
+    if let Err(e) = game::start(&s, &hardware::detect(), status.clone(), None) {
         eprintln!("VIREON: {e}");
         return std::process::ExitCode::FAILURE;
     }
     loop {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
-        if st.running.is_none() && !st.finished.is_empty() {
+        if !st.busy {
             let mut all: Vec<Run> = load("runs.json");
             all.append(&mut st.finished);
             save("runs.json", &all);
-            return std::process::ExitCode::SUCCESS;
+            return if st.error.is_some() { std::process::ExitCode::FAILURE } else { std::process::ExitCode::SUCCESS };
         }
     }
 }
