@@ -234,8 +234,43 @@ pub(crate) fn count(verdict: Verdict, joined: bool) {
     }
 }
 
+/// Why an execution refused for a change of binding was refused, by the exact
+/// state it binds against the last indirect execution's
+/// (`VICTORY_INDIRECT_AUDIT=1`, `crate::draw`; VIREON).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Audit {
+    /// Only bindings of the other kind changed (graphics ones before a
+    /// dispatch, compute ones before a draw): nothing this command reads.
+    OtherKindOnly,
+    /// Its kind's bindings changed and were set back: the same state (A→B→A).
+    SetBack,
+    /// Only the values of root constants differ: what a command signature
+    /// can set per record.
+    ConstantsOnly,
+    /// Descriptor tables or root views differ (same pipeline, heaps, buffers).
+    TablesOrViews,
+    /// The pipeline, the heaps, or vertex and index buffers differ.
+    PipelineOrBuffers,
+}
+
+static AUDIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn audit(why: Audit) {
+    AUDIT[why as usize].fetch_add(1, Ordering::Relaxed);
+}
+
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
+    let [other, back, constants, tables, pipeline] =
+        std::array::from_fn::<f64, 5, _>(|i| AUDIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if other + back + constants + tables + pipeline > 0.0 {
+        tracing::info!(
+            "indirect executions refused for a change of binding, looked at again with the exact state they bind \
+             (VICTORY_INDIRECT_AUDIT=1), per frame: {other:.0} changed only the other kind's bindings, {back:.0} set \
+             theirs and set them back, {constants:.0} differ in root constants only, {tables:.0} in tables or root \
+             views, {pipeline:.0} in pipeline, heaps or vertex and index buffers"
+        );
+    }
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
         std::array::from_fn::<f64, 12, _>(|i| COUNTS[i].swap(0, Ordering::Relaxed) as f64 / frames);
     let all = joins + first + between + counted + alone + differs + clamped + rebound + constants + unsettled + apart;

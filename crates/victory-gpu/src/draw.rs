@@ -734,6 +734,13 @@ pub(crate) struct State {
     recording: u64,
     /// See [`State::rebinds`].
     rebinds: [u64; 2],
+    /// The same changes by what they bind for ([`TYPED`]: graphics root
+    /// constants, graphics others, compute root constants, compute others,
+    /// shared: pipeline and heaps). VIREON.
+    typed_rebinds: [u64; 5],
+    /// With `VICTORY_INDIRECT_AUDIT=1`: what the last indirect execution of
+    /// the list used ([`Effective`]) and the typed counts then.
+    last_indirect: Option<(Effective, [u64; 5])>,
     /// Calls to `SetGraphicsRootSignature` / `SetComputeRootSignature` on the host list (tests).
     #[cfg(test)]
     pub(crate) root_binds: [u64; 2],
@@ -1808,6 +1815,51 @@ fn set(roots: &mut Vec<Root>, slot: u32, root: Root) -> bool {
 const CONSTANTS: usize = 0;
 const OTHERS: usize = 1;
 
+/// [`State::typed_rebinds`]'s slots.
+mod typed {
+    pub(super) const GFX_CONSTANTS: usize = 0;
+    pub(super) const GFX_OTHERS: usize = 1;
+    pub(super) const CS_CONSTANTS: usize = 2;
+    pub(super) const CS_OTHERS: usize = 3;
+    pub(super) const SHARED: usize = 4;
+}
+
+/// Whether indirect executions the joining refuses for a change of binding
+/// are looked at again with the exact state they use (`VICTORY_INDIRECT_AUDIT=1`;
+/// VIREON, a diagnostic, off by default: a copy of the binding per indirect
+/// execution). The frame line then says which refusals were changes the
+/// command does not see (the other kind's, or set and set back), root
+/// constants alone (what a signature could carry per record), or real.
+fn indirect_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_AUDIT").is_some_and(|v| v == "1"))
+}
+
+/// What a draw or dispatch binds, exactly (not a hash): its pipeline, the
+/// heaps, the root arguments of its kind, and for draws the vertex and index
+/// buffers.
+#[derive(Clone, PartialEq)]
+struct Effective {
+    pipeline: usize,
+    heaps: [usize; 2],
+    roots: Vec<Root>,
+    buffers: Option<([VertexView; 32], IndexView)>,
+}
+
+impl Effective {
+    /// Equal but for the values of root constants.
+    fn same_but_constants(&self, other: &Effective) -> bool {
+        self.pipeline == other.pipeline
+            && self.heaps == other.heaps
+            && self.buffers == other.buffers
+            && self.roots.len() == other.roots.len()
+            && self.roots.iter().zip(&other.roots).all(|(a, b)| match (a, b) {
+                (Root::Constants(_), Root::Constants(_)) => true,
+                _ => a == b,
+            })
+    }
+}
+
 /// The pass over the buffer views of `heap` that shaders pick by index
 /// ([`State::heap_buffers`]): their host slots are made, and the host copies
 /// they show are to be refreshed.
@@ -2081,6 +2133,8 @@ impl State {
         self.tables_gone = false;
         self.recording = 0;
         self.rebinds = [0; 2];
+        self.typed_rebinds = [0; 5];
+        self.last_indirect = None;
     }
 
     /// Clears guest and cached host bindings within a recording, retaining
@@ -2172,6 +2226,7 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
+        self.typed(typed::SHARED, self.pipeline != pipeline as usize);
         self.rebound(OTHERS, self.pipeline != pipeline as usize);
         self.pipeline = pipeline as usize;
     }
@@ -2184,6 +2239,7 @@ impl State {
                 self.heaps[usize::from(samplers)] = h as usize;
             }
         }
+        self.typed(typed::SHARED, was != self.heaps);
         self.rebound(OTHERS, was != self.heaps);
     }
 
@@ -2191,6 +2247,50 @@ impl State {
     /// root constants ([`CONSTANTS`]) or the rest ([`OTHERS`]).
     fn rebound(&mut self, what: usize, changed: bool) {
         self.rebinds[what] += u64::from(changed);
+    }
+
+    /// The same, by what the change binds for ([`typed`]).
+    fn typed(&mut self, slot: usize, changed: bool) {
+        self.typed_rebinds[slot] += u64::from(changed);
+    }
+
+    /// What the next execution of `kind` binds, exactly ([`Effective`]).
+    fn effective(&self, compute: bool) -> Effective {
+        Effective {
+            pipeline: self.pipeline,
+            heaps: self.heaps,
+            roots: if compute { self.compute.clone() } else { self.graphics.clone() },
+            buffers: (!compute).then_some((self.vertex, self.index)),
+        }
+    }
+
+    /// With [`indirect_audit`]: why an execution the joining refused for a
+    /// change of binding was refused, by what it binds now against the last
+    /// indirect execution of the list; and notes this one as the last.
+    fn audit_indirect(&mut self, compute: bool, verdict: crate::indirect::merge::Verdict) {
+        use crate::indirect::merge::{Audit, Verdict, audit};
+        let now = self.effective(compute);
+        if matches!(verdict, Verdict::Rebound | Verdict::Constants)
+            && let Some((last, counts)) = &self.last_indirect
+        {
+            let mine = if compute {
+                [typed::CS_CONSTANTS, typed::CS_OTHERS, typed::SHARED]
+            } else {
+                [typed::GFX_CONSTANTS, typed::GFX_OTHERS, typed::SHARED]
+            };
+            audit(if mine.iter().all(|&i| self.typed_rebinds[i] == counts[i]) {
+                Audit::OtherKindOnly
+            } else if now == *last {
+                Audit::SetBack
+            } else if now.same_but_constants(last) {
+                Audit::ConstantsOnly
+            } else if now.pipeline != last.pipeline || now.heaps != last.heaps || now.buffers != last.buffers {
+                Audit::PipelineOrBuffers
+            } else {
+                Audit::TablesOrViews
+            });
+        }
+        self.last_indirect = Some((now, self.typed_rebinds));
     }
 
     /// The times the title changed what the next draw or dispatch binds:
@@ -2216,11 +2316,13 @@ impl State {
 
     pub(crate) fn set_table(&mut self, compute: bool, slot: u32, handle: u64) {
         let changed = set(self.roots(compute), slot, Root::Table(handle));
+        self.typed(if compute { typed::CS_OTHERS } else { typed::GFX_OTHERS }, changed);
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64) {
         let changed = set(self.roots(compute), slot, Root::View(address));
+        self.typed(if compute { typed::CS_OTHERS } else { typed::GFX_OTHERS }, changed);
         self.rebound(OTHERS, changed);
     }
 
@@ -2240,6 +2342,7 @@ impl State {
             changed |= c[offset as usize..end] != *values;
             c[offset as usize..end].copy_from_slice(values);
         }
+        self.typed(if compute { typed::CS_CONSTANTS } else { typed::GFX_CONSTANTS }, changed);
         self.rebound(CONSTANTS, changed);
     }
 
@@ -2251,6 +2354,7 @@ impl State {
                 *slot = *v;
             }
         }
+        self.typed(typed::GFX_OTHERS, changed);
         self.rebound(OTHERS, changed);
     }
 
@@ -2260,11 +2364,13 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
+        self.typed(typed::GFX_OTHERS, changed);
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
+        self.typed(typed::GFX_OTHERS, self.index != index);
         self.rebound(OTHERS, self.index != index);
         self.index = index;
     }
@@ -7181,6 +7287,9 @@ impl State {
             joined
         };
         merge::count(verdict, joined);
+        if indirect_audit() {
+            self.audit_indirect(kind == DISPATCH, verdict);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);
         if !joined {
@@ -9961,5 +10070,37 @@ void cs(uint3 tid : SV_DispatchThreadID) {
         unsafe {
             VirtualFree(base as *mut _, 0, MEM_RELEASE);
         }
+    }
+}
+
+#[cfg(test)]
+mod indirect_audit_tests {
+    use super::{Effective, IndexView, Root, VertexView};
+
+    fn state(constants: Vec<u32>, table: u64) -> Effective {
+        Effective {
+            pipeline: 7,
+            heaps: [1, 2],
+            roots: vec![Root::Constants(constants), Root::Table(table), Root::View(0x1000)],
+            buffers: Some(([VertexView::default(); 32], IndexView::default())),
+        }
+    }
+
+    /// Exact equality, not a hash: a state set and set back is the same; one that
+    /// differs only in root constants is told apart from one whose table differs.
+    #[test]
+    fn effective_states_are_compared_exactly() {
+        let a = state(vec![1, 2, 3], 0x40);
+        assert!(a == state(vec![1, 2, 3], 0x40));
+        let constants = state(vec![1, 2, 4], 0x40);
+        assert!(a != constants && a.same_but_constants(&constants));
+        let table = state(vec![1, 2, 3], 0x80);
+        assert!(!a.same_but_constants(&table));
+        let mut pipeline = a.clone();
+        pipeline.pipeline = 8;
+        assert!(!a.same_but_constants(&pipeline));
+        let mut compute = a.clone();
+        compute.buffers = None;
+        assert!(!a.same_but_constants(&compute));
     }
 }
