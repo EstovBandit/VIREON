@@ -1,0 +1,30 @@
+name: NEXUS
+
+# VIREON's memory work, checked on Windows: the platform-free core, the sub-page
+# compare shaders on the WARP software adapter against the core's CPU reference,
+# the existing compare tests beside them, and the shader cache's tests.
+on:
+  push:
+    paths: ["crates/vireon-nexus/**", "crates/victory-gpu/**", ".github/workflows/nexus.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: NEXUS core
+        run: cargo test --locked --release -p vireon-nexus
+      - name: Sub-page compare on WARP, and the compare tests beside it
+        env:
+          VIREON_REQUIRE_WARP: "1"
+        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare warp_card_compare shader_cache --nocapture

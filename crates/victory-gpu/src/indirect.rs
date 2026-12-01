@@ -1175,6 +1175,112 @@ void main() {
         run_both(&mut warp, scattered, 2);
     }
 
+    /// VIREON NEXUS-A: [`crate::host::CARD_COMPARE_SUB`] makes exactly the 16
+    /// sub-page hashes of `vireon_nexus::subpiece::sub_hashes` for every piece
+    /// (a skewed copy, a short first and last piece), flags exactly the
+    /// sub-pages written, and [`crate::host::CARD_COMPARE_BATCH_SUB`] makes the
+    /// same hashes and `differs` dwords.
+    #[test]
+    fn warp_sub_compare_matches_the_cpu_reference() {
+        let Some(mut warp) = WarpHarness::new() else {
+            // (CI's NEXUS job sets it: there a missing adapter is a failure, not a pass.)
+            assert!(std::env::var_os("VIREON_REQUIRE_WARP").is_none(), "no WARP adapter");
+            return;
+        };
+        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE_SUB).expect("CARD_COMPARE_SUB must compile");
+        let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH_SUB).expect("CARD_COMPARE_BATCH_SUB must compile");
+        const PIECE: usize = 64 << 10;
+        const PIECES: u32 = 4;
+        const SKEW: u32 = 4096;
+        let size = PIECE * (PIECES as usize - 1);
+        let hash_bytes = 256 * u64::from(PIECES);
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
+        let (_hs, hs_ptr, hs_gpu) = warp.shared_buffer(hash_bytes);
+        let (_hb, hb_ptr, hb_gpu) = warp.shared_buffer(hash_bytes);
+        let (_ds, ds_ptr, ds_gpu) = warp.shared_buffer(256);
+        let (_db, db_ptr, db_gpu) = warp.shared_buffer(256);
+        let (_jobs, jobs_ptr, jobs_gpu) = warp.upload_buffer(256);
+        let mut content: Vec<u8> = (0..size).map(|i| ((i * 131) ^ (i >> 9) ^ 0x5A) as u8).collect();
+        // SAFETY: the mapping holds `size` bytes.
+        unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
+        let bounds = |piece: usize| {
+            let lo = (piece * PIECE).saturating_sub(SKEW as usize) & !15;
+            let hi = (((piece + 1) * PIECE - SKEW as usize).min(size) + 15) & !15;
+            (lo, hi)
+        };
+        let run = |warp: &mut WarpHarness, mode: u32| {
+            // SAFETY: open list, live buffers, the root signatures' parameters all set.
+            unsafe {
+                for slot in 0..PIECES as usize {
+                    ds_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                    db_ptr.cast::<u32>().add(slot).write_volatile(0xDEAD_BEEF);
+                }
+                warp.list.SetComputeRootSignature(&single.root);
+                warp.list.SetPipelineState(&single.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, ds_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, ds_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(5, ds_gpu);
+                let constants = [0u32, SKEW, size as u32, PIECES, 0, mode, 0, 0, 0];
+                warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
+                warp.list.Dispatch(PIECES, 1, 1);
+                for piece in 0..PIECES {
+                    jobs_ptr.cast::<[u32; 2]>().add(piece as usize).write_volatile([piece, piece * 4]);
+                }
+                warp.list.SetComputeRootSignature(&batch.root);
+                warp.list.SetPipelineState(&batch.pso);
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, hb_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(4, db_gpu);
+                let constants = [SKEW, size as u32, 0, mode];
+                warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+                warp.list.Dispatch(PIECES, 1, 1);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the card finished both passes; the mappings hold these sizes.
+            unsafe {
+                let read = |ptr: *mut u8, n: usize| std::slice::from_raw_parts(ptr.cast::<u32>().cast_const(), n).to_vec();
+                (read(hs_ptr, hash_bytes as usize / 4), read(hb_ptr, hash_bytes as usize / 4), read(ds_ptr, PIECES as usize), read(db_ptr, PIECES as usize))
+            }
+        };
+        let reference = |content: &[u8]| -> Vec<u32> {
+            (0..PIECES as usize)
+                .flat_map(|piece| {
+                    let (lo, hi) = bounds(piece);
+                    vireon_nexus::subpiece::sub_hashes(&content[lo..hi]).into_iter().flatten()
+                })
+                .collect()
+        };
+        // Mode 0 stores: every hash as the CPU makes it, both shaders alike.
+        let (hs, hb, _, _) = run(&mut warp, 0);
+        assert_eq!(hs, reference(&content), "the sub-page hashes differ from the CPU reference");
+        assert_eq!(hs, hb, "the batched pass hashes differently");
+        // Nothing written: mode 1 flags nothing.
+        let (_, _, ds, db) = run(&mut warp, 1);
+        assert_eq!(ds, vec![0; PIECES as usize]);
+        assert_eq!(ds, db);
+        // Bytes written in piece 1's sub-page 3 and piece 2's sub-pages 0 and 15.
+        let (b1, _) = bounds(1);
+        let (b2, h2) = bounds(2);
+        for at in [b1 + 3 * 4096 + 100, b2 + 8, h2 - 1] {
+            content[at] ^= 0x81;
+            // SAFETY: inside the mapping.
+            unsafe { now_ptr.add(at).write_volatile(content[at]) };
+        }
+        let (_, _, ds, db) = run(&mut warp, 2);
+        let masks: Vec<u32> = ds.iter().map(|d| d >> 16).collect();
+        assert_eq!(masks, vec![0, 1 << 3, 1 | 1 << 15, 0], "differs: {ds:#x?}");
+        assert!(ds.iter().zip(&masks).all(|(d, m)| (d & 1 == 1) == (*m != 0)));
+        assert_eq!(ds, db, "the batched pass flags differently");
+        // Mode 2 stored the new hashes: the CPU reference of the new bytes.
+        let (hs, hb, ds, _) = run(&mut warp, 1);
+        assert_eq!(ds, vec![0; PIECES as usize]);
+        assert_eq!(hs, reference(&content));
+        assert_eq!(hs, hb);
+    }
+
     /// Told 4 as well (`host::land_capture`), the compare copies each piece it
     /// finds differing into a slot of the plan's, in order of finding, while
     /// the plan has slots, and says beside the flag which slot (plus one);

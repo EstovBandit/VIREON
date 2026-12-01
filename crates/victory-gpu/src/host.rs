@@ -4350,6 +4350,187 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+/// [`CARD_COMPARE`] with a hash per 4 KiB sub-page (`VICTORY_SUB_PIECES=1`,
+/// [`crate::shadow::sub_pieces`]; VIREON NEXUS-A). The same bindings, modes
+/// and loads: thread `t` loads `lo + t*16 + k*1024`, and steps `k = 4s..4s+4`
+/// are sub-page `s`, so each thread starts a hash per sub-page, and 16
+/// threads, not one, fold the 16 columns of 64. Hashes are 256 bytes a piece
+/// (16 per sub-page). The `differs` dword: bit 0 differs, bits 1-15 a fold of
+/// the hashes, bits 16-31 the sub-pages that differ. Checked against
+/// `vireon_nexus::subpiece::sub_hashes` on WARP
+/// (`warp_sub_compare_matches_the_cpu_reference`).
+pub(crate) const CARD_COMPARE_SUB: &str = r#"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define SLOT 65600u
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint compare;
+    uint cap_counter;
+    uint cap_base;
+    uint cap_limit;
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+RWByteAddressBuffer slots : register(u2);
+RWByteAddressBuffer capture : register(u3);
+groupshared uint4 cols[16][64];
+groupshared uint taken;
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint piece = first + id.x;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    [loop]
+    for (uint s = 0u; s < 16u; ++s) {
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (thread + s * 64u);
+        uint at = lo + thread * 16u + s * 4096u;
+        uint4 v0 = at + 0u < hi ? now.Load4(at + 0u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v1 = at + 1024u < hi ? now.Load4(at + 1024u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v2 = at + 2048u < hi ? now.Load4(at + 2048u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v3 = at + 3072u < hi ? now.Load4(at + 3072u) : uint4(0u, 0u, 0u, 0u);
+        if (at + 0u < hi) { h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 1024u < hi) { h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 2048u < hi) { h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 3072u < hi) { h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        cols[s][thread] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        uint4 c = cols[thread][0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            c = (c ^ cols[thread][i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            c = c.yzwx ^ (c >> 15);
+        }
+        uint hat = piece * 256u + thread * 16u;
+        uint d = 0u;
+        if (compare != 0u) d = any(c != hashes.Load4(hat)) ? 1u : 0u;
+        if (compare == 0u || (compare & 2u) != 0u) hashes.Store4(hat, c);
+        // (Read by thread 0 after the barrier; each thread writes its own column.)
+        cols[thread][0] = uint4(d, c.x ^ (c.y * 3u) ^ (c.z * 5u) ^ (c.w * 7u), 0u, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread == 0u) {
+        uint slot = 0u;
+        if (compare != 0u) {
+            uint mask = 0u;
+            uint folded = 0u;
+            [unroll]
+            for (uint s = 0u; s < 16u; ++s) {
+                mask |= cols[s][0].x << s;
+                folded ^= cols[s][0].y * (2u * s + 1u);
+            }
+            bool differ = mask != 0u;
+            differs.Store(out_at + id.x * 4u, (mask << 16u) | ((folded & 0x7FFFu) << 1u) | (differ ? 1u : 0u));
+            if ((compare & 4u) != 0u) {
+                if (differ) {
+                    uint n;
+                    slots.InterlockedAdd(cap_counter, 1u, n);
+                    if (n < cap_limit) slot = cap_base + n + 1u;
+                }
+                slots.Store(out_at + id.x * 4u, slot);
+            }
+        }
+        taken = slot;
+    }
+    if ((compare & 4u) == 0u) return;
+    GroupMemoryBarrierWithGroupSync();
+    uint slot = taken;
+    if (slot == 0u) return;
+    uint to = (slot - 1u) * SLOT;
+    [loop]
+    for (uint a = lo + thread * 16u; a < hi; a += 1024u) {
+        capture.Store4(to + (a - lo), now.Load4(a));
+    }
+}
+"#;
+
+/// [`CARD_COMPARE_BATCH`] with a hash per 4 KiB sub-page, as
+/// [`CARD_COMPARE_SUB`] (the same hashes, the same `differs` dwords).
+pub(crate) const CARD_COMPARE_BATCH_SUB: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Batch : register(b0) {
+    uint skew;
+    uint size;
+    uint job_base;
+    uint compare;  // 0: store hashes; 1: compare; 2: compare and store
+};
+ByteAddressBuffer now : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer hashes : register(u0);
+RWByteAddressBuffer differs : register(u1);
+groupshared uint4 cols[16][64];
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint2 job = jobs.Load2(job_base + id.x * 8u);
+    uint piece = job.x;
+    uint out_at = job.y;
+    uint lo = piece * 65536u;
+    lo = lo > skew ? lo - skew : 0u;
+    uint hi = min((piece + 1u) * 65536u - skew, size);
+    lo = lo & ~15u;
+    hi = (hi + 15u) & ~15u;
+    [loop]
+    for (uint s = 0u; s < 16u; ++s) {
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (thread + s * 64u);
+        uint at = lo + thread * 16u + s * 4096u;
+        uint4 v0 = at + 0u < hi ? now.Load4(at + 0u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v1 = at + 1024u < hi ? now.Load4(at + 1024u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v2 = at + 2048u < hi ? now.Load4(at + 2048u) : uint4(0u, 0u, 0u, 0u);
+        uint4 v3 = at + 3072u < hi ? now.Load4(at + 3072u) : uint4(0u, 0u, 0u, 0u);
+        if (at + 0u < hi) { h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 1024u < hi) { h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 2048u < hi) { h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        if (at + 3072u < hi) { h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        cols[s][thread] = h;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread < 16u) {
+        uint4 c = cols[thread][0];
+        [loop]
+        for (uint i = 1u; i < 64u; ++i) {
+            c = (c ^ cols[thread][i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            c = c.yzwx ^ (c >> 15);
+        }
+        uint hat = piece * 256u + thread * 16u;
+        uint d = 0u;
+        if (compare != 0u) d = any(c != hashes.Load4(hat)) ? 1u : 0u;
+        if (compare != 1u) hashes.Store4(hat, c);
+        cols[thread][0] = uint4(d, c.x ^ (c.y * 3u) ^ (c.z * 5u) ^ (c.w * 7u), 0u, 0u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (thread != 0u || compare == 0u) return;
+    uint mask = 0u;
+    uint folded = 0u;
+    [unroll]
+    for (uint s = 0u; s < 16u; ++s) {
+        mask |= cols[s][0].x << s;
+        folded ^= cols[s][0].y * (2u * s + 1u);
+    }
+    differs.Store(out_at, (mask << 16u) | ((folded & 0x7FFFu) << 1u) | (mask != 0u ? 1u : 0u));
+}
+"#;
+
+/// Bytes of written pieces not fetched since the start, because only their
+/// written sub-pages were (`VICTORY_SUB_PIECES=1`).
+pub(crate) static SUB_PIECES_SAVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The compare's sources in force: the sub-page ones with
+/// [`crate::shadow::sub_pieces`].
+fn card_compare_sources() -> (&'static str, &'static str) {
+    if crate::shadow::sub_pieces() { (CARD_COMPARE_SUB, CARD_COMPARE_BATCH_SUB) } else { (CARD_COMPARE, CARD_COMPARE_BATCH) }
+}
+
 /// Whether multi-span rehash and compare passes on a carded copy are batched
 /// through [`CARD_COMPARE_BATCH`] (`VICTORY_CARD_BATCH=0`: off, per-span
 /// `card_pass` as before).
@@ -8059,8 +8240,9 @@ impl Host {
 
     fn make_card_work(&self) -> windows::core::Result<(CardShared, CardWork)> {
         // The system's compiler, then DXC (Wine's builtin refuses it).
-        let code = crate::hlsl::compile_for("card compare", CARD_COMPARE, "main", "cs_5_1")?;
-        let batch_code = crate::hlsl::compile_for("card compare batch", CARD_COMPARE_BATCH, "main", "cs_5_1")?;
+        let (single, batch) = card_compare_sources();
+        let code = crate::hlsl::compile_for("card compare", single, "main", "cs_5_1")?;
+        let batch_code = crate::hlsl::compile_for("card compare batch", batch, "main", "cs_5_1")?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.
@@ -9012,6 +9194,33 @@ impl Host {
                 captured.extend(this);
             }
         }
+        // With sub-page compares (`VICTORY_SUB_PIECES=1`): for each piece
+        // (copy, number), the sub-pages any of these plans found written, all
+        // plans together, as they are fetched once. A piece flagged by a range
+        // not compared, or by a compare without a mask, is whole (`u16::MAX`).
+        let sub_masks: Option<std::collections::HashMap<(usize, u32), u16>> =
+            differs.filter(|_| crate::shadow::sub_pieces()).map(|differs| {
+                let mut masks = std::collections::HashMap::new();
+                for &(plan, _) in plans {
+                    for r in plan.ranges.iter().filter(|r| !r.picked) {
+                        let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
+                        for p in 0..r.span.pieces {
+                            let mask = match differs.get((r.at + p) as usize) {
+                                _ if !r.compared => u16::MAX,
+                                Some(&d) if torn::flagged(d) => match (d >> 16) as u16 {
+                                    0 => u16::MAX,
+                                    m => m,
+                                },
+                                Some(_) => continue,
+                                None => u16::MAX,
+                            };
+                            *masks.entry((copy, r.span.first + p)).or_insert(0) |= mask;
+                        }
+                    }
+                }
+                masks
+            });
+        let mut sub_saved = 0u64;
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -9069,10 +9278,22 @@ impl Host {
                                 Some(&Some((bytes, after))) if from <= lo && hi <= to => {
                                     taken.push((r.shadow.clone(), lo, hi, bytes + (lo - from), after));
                                 }
-                                _ => {
-                                    pieces.push((r.shadow.clone(), lo, hi, total));
-                                    total += (hi - lo) as u64;
-                                }
+                                _ => match sub_masks.as_ref().map(|m| m.get(&(copy, piece)).copied().unwrap_or(u16::MAX)) {
+                                    // Only the sub-pages written (NEXUS-A).
+                                    Some(mask) if mask != u16::MAX => {
+                                        let mut kept = 0;
+                                        for (a, b) in vireon_nexus::subpiece::sub_runs(from, lo, hi, mask) {
+                                            pieces.push((r.shadow.clone(), a, b, total));
+                                            total += (b - a) as u64;
+                                            kept += b - a;
+                                        }
+                                        sub_saved += (hi - lo - kept) as u64;
+                                    }
+                                    _ => {
+                                        pieces.push((r.shadow.clone(), lo, hi, total));
+                                        total += (hi - lo) as u64;
+                                    }
+                                },
                             }
                         }
                     }
@@ -9095,6 +9316,9 @@ impl Host {
                     (shadow.clone(), lo, lo + len, at)
                 })
                 .collect();
+        }
+        if sub_saved > 0 {
+            SUB_PIECES_SAVED.fetch_add(sub_saved, Ordering::Relaxed);
         }
         land::spent(land::stat::GATHER, gathering);
         // Captured pieces go in first, with no fetch; what is fetched below is
@@ -16635,6 +16859,13 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                let saved = SUB_PIECES_SAVED.swap(0, Ordering::Relaxed);
+                if saved > 0 {
+                    tracing::info!(
+                        "sub-page compares (VICTORY_SUB_PIECES=1): {:.1} MB a frame of written pieces not fetched, only their written 4 KiB",
+                        saved as f64 / 1e6 / frames
+                    );
+                }
             }
             {
                 // What the copies' memo of ranges taken whole saved

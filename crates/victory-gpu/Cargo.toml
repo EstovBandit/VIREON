@@ -9,6 +9,8 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+# VIREON NEXUS: sub-page fetch plans and coherence bookkeeping (platform-free).
+vireon-nexus.workspace = true
 # mimalloc (MIT) as the global allocator instead of the Windows heap (after HotScarlett).
 mimalloc = { version = "0.1.52", default-features = false }
 zlib-rs.workspace = true

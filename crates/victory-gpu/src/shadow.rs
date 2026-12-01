@@ -563,9 +563,40 @@ pub(crate) fn card_stats() -> [u64; 10] {
 
 /// The bytes of the hashes kept on the card for a copy of `size` bytes: 16
 /// for each 64 KiB piece (a copy that does not start on a piece boundary
-/// has one piece more).
+/// has one piece more); 256 with [`sub_pieces`], one per 4 KiB sub-page.
 pub(crate) fn card_hash_bytes(size: u64) -> u64 {
-    (size / PIECE as u64 + 2) * 16
+    (size / PIECE as u64 + 2) * card_hash_stride()
+}
+
+/// The bytes of hash the compare keeps per piece ([`card_hash_bytes`]).
+pub(crate) fn card_hash_stride() -> u64 {
+    if sub_pieces() { 256 } else { 16 }
+}
+
+/// `VICTORY_SUB_PIECES=1` (VIREON NEXUS-A; off by default): the compare on
+/// the card hashes each 4 KiB sub-page of a 64 KiB piece apart, from the very
+/// loads it made for the piece (`host::CARD_COMPARE_SUB`), and says which
+/// sub-pages differ; the relay then fetches and merges those sub-pages, not
+/// the piece around them. The audit measured 98 MB fetched a frame to put
+/// 16 MB (`docs/unified-memory-audit.md` 3.1): a piece was fetched whole for
+/// one changed dword. A merge takes only bytes that differ either way, so
+/// what lands is the same; what crosses the bus is what changed, in 4 KiB.
+///
+/// Off while `VICTORY_FETCH_CHECK` is on: its check of torn pieces hashes
+/// whole pieces against the compare's 31-bit fold, which a sub-page compare
+/// does not make. Read once, before the first compare is built.
+pub(crate) fn sub_pieces() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_SUB_PIECES").is_some_and(|v| v == "1");
+        let torn = std::env::var_os("VICTORY_FETCH_CHECK").is_some_and(|v| v == "1");
+        if asked && torn {
+            tracing::warn!("VICTORY_SUB_PIECES=1 left off: VICTORY_FETCH_CHECK=1 checks whole pieces");
+        } else if asked {
+            tracing::info!("the compare on the card finds written 4 KiB sub-pages; only those are fetched (VICTORY_SUB_PIECES=1)");
+        }
+        asked && !torn
+    })
 }
 
 /// A buffer of `size` bytes in the card's memory for a title buffer's

@@ -107,6 +107,34 @@ groupshared uint4 cols[16][64];
     }
 "#;
 
+/// The offsets of a piece to fetch for its changed sub-pages `mask`, joined where adjacent.
+/// `hashed_from` is where the compare started hashing the piece (`Shadow::card_hashed`'s
+/// first offset: sub-page `s` is `[hashed_from + 4096 s, hashed_from + 4096 (s + 1))`), and
+/// `[lo, hi)` the piece's part that is fetched at all (`Shadow::card_piece`). A mask of 0
+/// (a piece flagged by something other than this compare) is the whole piece.
+pub fn sub_runs(hashed_from: usize, lo: usize, hi: usize, mask: u16) -> Vec<(usize, usize)> {
+    let mask = if mask == 0 { u16::MAX } else { mask };
+    let sub = SUB as usize;
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for s in (0..SUBS as usize).filter(|s| mask & (1 << s) != 0) {
+        let (a, b) = ((hashed_from + s * sub).max(lo), (hashed_from + (s + 1) * sub).min(hi));
+        if a >= b {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(last) if last.1 >= a => last.1 = last.1.max(b),
+            _ => runs.push((a, b)),
+        }
+    }
+    // The last sub-page of a piece whose hashed range was rounded up: its tail.
+    if mask & (1 << (SUBS - 1)) != 0
+        && let Some(last) = runs.last_mut()
+    {
+        last.1 = last.1.max(hi);
+    }
+    runs
+}
+
 /// Copy regions for a copy's changed sub-pages.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FetchPlan {
@@ -193,6 +221,37 @@ mod tests {
         let mut b = short.to_vec();
         b[19 * 1024] ^= 1;
         assert_eq!(changed(&h, &sub_hashes(&b)), 1 << 4);
+    }
+
+    #[test]
+    fn sub_runs_cover_exactly_the_changed_sub_pages() {
+        let p = PIECE as usize;
+        let sub = SUB as usize;
+        // A whole piece at 0: sub-pages 0, 1 and 5.
+        assert_eq!(sub_runs(0, 0, p, 0b10_0011), vec![(0, 2 * sub), (5 * sub, 6 * sub)]);
+        // 0 means the whole piece.
+        assert_eq!(sub_runs(0, 0, p, 0), vec![(0, p)]);
+        // A copy that starts 0x100 into its first piece: hashed from 0, fetched from 0;
+        // a piece further on is hashed from its own start.
+        assert_eq!(sub_runs(3 * p - 0x100, 3 * p - 0x100, 4 * p - 0x100, 1 << 15), vec![(4 * p - 0x100 - sub, 4 * p - 0x100)]);
+        // Clipped to the part fetched (a span that ends inside the piece).
+        assert_eq!(sub_runs(0, 0, 5000, 0b11), vec![(0, 5000)]);
+        assert_eq!(sub_runs(0, 6000, p, 0b1), Vec::<(usize, usize)>::new());
+        // Every changed byte of a random piece is inside a run.
+        let mut seed = 77u64;
+        for _ in 0..500 {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            let mask = (seed >> 33) as u16;
+            let lo = ((seed >> 7) % 3000) as usize;
+            let runs = sub_runs(0, lo, p, mask);
+            for s in (0..SUBS as usize).filter(|s| mask == 0 || mask & (1 << s) != 0) {
+                let (a, b) = ((s * sub).max(lo), (s + 1) * sub);
+                if a < b {
+                    assert!(runs.iter().any(|r| r.0 <= a && b <= r.1), "{mask:#x} {lo} {s}");
+                }
+            }
+            assert!(runs.windows(2).all(|w| w[0].1 < w[1].0));
+        }
     }
 
     #[test]

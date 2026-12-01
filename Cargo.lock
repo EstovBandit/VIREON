@@ -708,6 +708,7 @@ dependencies = [
  "victory-formats",
  "victory-pipeline",
  "victory-shader",
+ "vireon-nexus",
  "windows",
  "windows-sys",
  "zlib-rs",
