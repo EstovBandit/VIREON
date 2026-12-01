@@ -27,6 +27,6 @@ jobs:
       - name: Sub-page compare on WARP, and the compare tests beside it
         env:
           VIREON_REQUIRE_WARP: "1"
-        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare warp_card_compare shader_cache vireon_cap_tests first_upload --nocapture
+        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare warp_card_compare shader_cache vireon_cap_tests first_upload written_spans_tests indirect_audit_tests frame_log --nocapture
       - name: Shader translator (the hair fold)
         run: cargo test --locked -p victory-shader --lib -- bitcode::opt

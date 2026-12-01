@@ -16,6 +16,7 @@ mod game;
 mod hardware;
 mod runs;
 mod settings;
+mod summary;
 mod theme;
 
 use std::path::{Path, PathBuf};
@@ -96,11 +97,13 @@ fn newest_log(home: &Path, since: u64) -> Option<PathBuf> {
         .map(|(_, p)| p)
 }
 
-/// A run's numbers from its per-frame CSV, with the log's frame-account lines beside them.
-fn read_csv_stats(csv: &str, log: &str, skip: u32) -> Option<Stats> {
-    let text = std::fs::read_to_string(csv).ok()?;
-    let log = std::fs::read(log).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
-    runs::analyse_csv(&text, f64::from(skip), log.as_deref())
+/// A run's numbers from its per-frame CSV over its route, with the log's frame-account lines
+/// and the GPU timing CSV beside them. `entry`: the route's first seconds, counted apart.
+fn read_csv_stats(run: &Run, entry: u32) -> Option<Stats> {
+    let text = std::fs::read_to_string(&run.csv).ok()?;
+    let log = std::fs::read(&run.log).ok().map(|b| String::from_utf8_lossy(&b).into_owned());
+    let gpu = std::fs::read_to_string(&run.gpu_csv).ok();
+    runs::analyse_csv(&text, f64::from(entry), log.as_deref(), run.route, gpu.as_deref())
 }
 
 fn read_stats(log: &Path, skip: u32) -> Option<Stats> {
@@ -692,15 +695,15 @@ impl App {
     fn runs_tab(&mut self, ui: &mut egui::Ui) {
         theme::section(ui, "MEASURE");
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Leave out the first").color(C::DIM));
+            ui.label(RichText::new("Count the first").color(C::DIM));
             ui.add(egui::DragValue::new(&mut self.s.skip_seconds).range(0..=600).suffix(" s"));
-            ui.label(RichText::new("of each run (loading, shader warm-up).").color(C::DIM));
+            ui.label(RichText::new("of each route apart (cold caches, streaming in).").color(C::DIM));
             if theme::small_button(ui, "Re-read all").clicked() {
                 for r in &mut self.runs {
                     if !r.log.is_empty() {
                         r.stats = read_stats(Path::new(&r.log), self.s.skip_seconds);
                     }
-                    if let Some(st) = read_csv_stats(&r.csv, &r.log, self.s.skip_seconds) {
+                    if let Some(st) = read_csv_stats(r, self.s.skip_seconds) {
                         r.stats = Some(st);
                     }
                 }
@@ -732,6 +735,8 @@ impl App {
                             note: String::new(),
                             csv: String::new(),
                             crash: String::new(),
+                            route: None,
+                            gpu_csv: String::new(),
                         });
                         save("runs.json", &self.runs);
                         self.say("Log added.", true);
@@ -814,19 +819,74 @@ impl App {
         if (sa.seconds.min(sb.seconds)) < 60.0 {
             theme::note(ui, "A run shorter than a minute: run-to-run noise can be bigger than the difference.", C::WARN);
         }
+        for (name, r, st) in [("A", ra, sa), ("B", rb, sb)] {
+            if !st.complete || !r.crash.is_empty() || st.gpu_incomplete > 0 {
+                theme::note(
+                    ui,
+                    &format!(
+                        "{name} is an incomplete capture{}{}{}: its numbers stop where it stopped.",
+                        if r.crash.is_empty() { String::new() } else { format!(" ({})", r.crash) },
+                        if st.complete { "" } else { "; its frame CSV was cut off" },
+                        if st.gpu_incomplete > 0 { format!("; {} timed GPU lists never finished", st.gpu_incomplete) } else { String::new() }
+                    ),
+                    C::WARN,
+                );
+            }
+        }
+        // The route each is measured over, by hand where the found one is wrong.
+        let mut reread = None;
+        for (name, i) in [("A", a), ("B", b)] {
+            let Some(st) = self.runs[i].stats.clone() else { continue };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{name} route")).color(C::DIM));
+                let (mut from, mut to) = self.runs[i].route.unwrap_or((st.route_start_s, st.route_end_s));
+                let moved = ui.add(egui::DragValue::new(&mut from).range(0.0..=36000.0).speed(0.5).suffix(" s")).changed()
+                    | ui.add(egui::DragValue::new(&mut to).range(0.0..=36000.0).speed(0.5).suffix(" s")).changed();
+                if moved && to > from {
+                    self.runs[i].route = Some((from, to));
+                    reread = Some(i);
+                }
+                let found = self.runs[i].route.is_none();
+                ui.label(RichText::new(if found { "found: the gameplay stretch" } else { "set by hand" }).size(11.0).color(C::DIM));
+                if !found && theme::small_button(ui, "Find").clicked() {
+                    self.runs[i].route = None;
+                    reread = Some(i);
+                }
+                ui.label(
+                    RichText::new(format!(
+                        "· {} frames, {} under 500 draws kept; first {} s apart: {} frames, {} over 100 ms",
+                        st.frames, st.low_draw_frames, self.s.skip_seconds, st.entry_frames, st.entry_over_100
+                    ))
+                    .size(11.0)
+                    .color(C::DIM),
+                );
+            });
+        }
+        if let Some(i) = reread {
+            if let Some(st) = read_csv_stats(&self.runs[i], self.s.skip_seconds) {
+                self.runs[i].stats = Some(st);
+            }
+            save("runs.json", &self.runs);
+        }
+        let (ra, rb) = (&self.runs[a], &self.runs[b]);
+        let (Some(sa), Some(sb)) = (&ra.stats, &rb.stats) else { return };
         theme::card(ui, |ui| {
             egui::Grid::new("cmp").num_columns(4).spacing([24.0, 6.0]).show(ui, |ui| {
                 for h in ["", "A", "B", "Change"] {
                     ui.label(RichText::new(h).strong().color(C::DIM));
                 }
                 ui.end_row();
-                let rows: [(&str, f64, f64, bool, &str); 6] = [
+                let rows: [(&str, f64, f64, bool, &str); 10] = [
                     ("Average fps", sa.avg_fps, sb.avg_fps, true, ""),
                     ("Median frame", sa.median_ms, sb.median_ms, false, " ms"),
+                    ("p95 frame", sa.p95_ms, sb.p95_ms, false, " ms"),
                     ("p99 frame", sa.p99_ms, sb.p99_ms, false, " ms"),
                     ("Longest frame", sa.longest_ms, sb.longest_ms, false, " ms"),
-                    ("Hitches > 50 ms / min", sa.hitches_per_min(), sb.hitches_per_min(), false, ""),
+                    ("Frames > 50 ms / min", sa.hitches_per_min(), sb.hitches_per_min(), false, ""),
+                    ("Frames > 100 ms", sa.over_100 as f64, sb.over_100 as f64, false, ""),
                     ("Preparing (CPU)", sa.preparing_ms.unwrap_or(0.0), sb.preparing_ms.unwrap_or(0.0), false, " ms"),
+                    ("Card, median frame", sa.gpu_p50_ms.unwrap_or(0.0), sb.gpu_p50_ms.unwrap_or(0.0), false, " ms"),
+                    ("Entry: frames > 100 ms", sa.entry_over_100 as f64, sb.entry_over_100 as f64, false, ""),
                 ];
                 for (name, x, y, up, unit) in rows {
                     ui.label(RichText::new(name).color(C::TEXT_SOFT));
@@ -1029,6 +1089,24 @@ fn headless_play() -> std::process::ExitCode {
 fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--play") {
         return headless_play();
+    }
+    // `--summary <folder> [--entry <seconds>]`: a set of trials summarised into
+    // `<folder>/summary.md` (no window; the result is the file).
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--summary") {
+        let Some(folder) = args.get(i + 1) else { return std::process::ExitCode::FAILURE };
+        let entry = args.iter().position(|a| a == "--entry").and_then(|j| args.get(j + 1)).and_then(|v| v.parse().ok()).unwrap_or(30.0);
+        return match summary::run(Path::new(folder), entry) {
+            Ok(out) => {
+                println!("{}", out.display());
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("VIREON: {e}");
+                let _ = std::fs::write(Path::new(folder).join("summary-error.txt"), &e);
+                std::process::ExitCode::FAILURE
+            }
+        };
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

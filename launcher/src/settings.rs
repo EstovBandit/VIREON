@@ -210,6 +210,18 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; audit 7.2 cause 4 (shader_cache.rs)",
     },
     Experiment {
+        id: "exact_runs",
+        title: "Exact refresh runs (variant 2)",
+        switches: &[("VICTORY_EXACT_RUNS", "1")],
+        risk: Risk::Medium,
+        what: "A submission refreshes each copy of game memory over the exact runs its lists read, joined \
+               only within 64 KiB, instead of one span from the lowest byte read to the highest. The clean check \
+               and the write-watch question cost the span's length (two reads at the ends of a 174 MB heap walk \
+               44,500 pages). Bytes between runs are no longer refreshed as a side effect: check a run with \
+               \"Verify copies sent to the card\" separately.",
+        source: "VIREON; upstream PR 3650 (host.rs Batch)",
+    },
+    Experiment {
         id: "value_wait_narrow",
         title: "Narrow memory-value waits",
         switches: &[("VICTORY_VALUE_WAIT_NARROW", "1")],
@@ -286,6 +298,16 @@ pub const EXPERIMENTS: &[Experiment] = &[
         what: "Puts back the accounting that counted free texture-block memory as other card memory and \
                refused nearly every new texture (59,900 in 5 s in the 2026-12-01 log). Only to compare.",
         source: "VIREON; resource.rs dynamic_texture_cap",
+    },
+    Experiment {
+        id: "indirect_audit",
+        title: "Audit refused indirect merges",
+        switches: &[("VICTORY_INDIRECT_AUDIT", "1")],
+        risk: Risk::Diagnostic,
+        what: "For every indirect execution refused for a binding change, compares the exact state it binds \
+               with the previous one: other kind's changes only, set and set back, root constants only, tables \
+               or views, pipeline or buffers. A copy of the binding per execution: for measuring, not play.",
+        source: "VIREON; draw.rs audit_indirect, indirect/merge.rs",
     },
     Experiment {
         id: "fetch_check",

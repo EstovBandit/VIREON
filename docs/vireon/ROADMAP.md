@@ -79,6 +79,9 @@ the game yet.
 | Canonical reserved-buffer backing of all memory | Rejected: tile mappings into title-memory heaps remove the device (`inplace.rs`) |
 | A/B testing loop | **Built**: launcher RUNS & COMPARE |
 
+**Frame-time protocol (control, variants, commands, counters):** see
+[BENCH-PROTOCOL.md](BENCH-PROTOCOL.md).
+
 **2026-12-01 05:20 log (the GPU hang):** see [LOG-2026-12-01-0520.md](LOG-2026-12-01-0520.md):
 crash suspects, the per-frame cost table and the strategies ranked by expected payoff.
 

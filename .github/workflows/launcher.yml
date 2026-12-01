@@ -4,9 +4,9 @@ name: Launcher
 # artifact of the run: Actions -> Launcher -> the latest run -> vireon-launcher.
 on:
   push:
-    paths: ["launcher/**", ".github/workflows/launcher.yml", "rust-toolchain.toml"]
+    paths: ["launcher/**", "scripts/**", ".github/workflows/launcher.yml", "rust-toolchain.toml"]
   pull_request:
-    paths: ["launcher/**", ".github/workflows/launcher.yml"]
+    paths: ["launcher/**", "scripts/**", ".github/workflows/launcher.yml"]
   workflow_dispatch:
 
 permissions:
@@ -34,6 +34,17 @@ jobs:
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked
+      - name: PowerShell scripts parse
+        shell: pwsh
+        working-directory: .
+        run: |
+          $bad = 0
+          foreach ($f in Get-ChildItem scripts -Filter *.ps1) {
+            $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$null, [ref]$errors) | Out-Null
+            if ($errors) { Write-Host "$($f.Name):"; $errors | ForEach-Object { Write-Host "  $_" }; $bad++ }
+          }
+          if ($bad) { exit 1 }
       - uses: actions/upload-artifact@v4
         with:
           name: vireon-launcher

@@ -261,9 +261,18 @@ pub fn start(
     env(&mut game);
     // Every present of the run, for exact percentiles (`VICTORY_BENCH_CSV`; the runtime
     // never overwrites a file, so each start has its own).
-    let csv = crate::own_dir().join("frames").join(format!("run-{}-{}.csv", crate::now(), std::process::id()));
-    let _ = std::fs::create_dir_all(csv.parent().unwrap_or(Path::new(".")));
-    game.env("VICTORY_BENCH_CSV", &csv);
+    // Through `--set`: `victory play` clears every other VICTORY_ variable of
+    // the environment it is started with, so these never reached it before.
+    // Absolute paths of their own (the runtime never overwrites a file).
+    static STARTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let stem = format!("run-{}-{}-{}", crate::now(), std::process::id(), STARTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let frames_dir = crate::own_dir().join("frames");
+    let _ = std::fs::create_dir_all(&frames_dir);
+    let frames_dir = std::fs::canonicalize(&frames_dir).unwrap_or(frames_dir);
+    let csv = frames_dir.join(format!("{stem}.csv"));
+    let gpu_csv = frames_dir.join(format!("{stem}-gpu.csv"));
+    game.arg("--set").arg(format!("VICTORY_BENCH_CSV={}", csv.display()));
+    game.arg("--set").arg(format!("VICTORY_GPU_CSV={}", gpu_csv.display()));
     let priority = s.priority.creation_flag();
     let started = crate::now();
     let mut run = Run {
@@ -278,6 +287,8 @@ pub fn start(
         note: String::new(),
         csv: csv.to_string_lossy().into_owned(),
         crash: String::new(),
+        route: None,
+        gpu_csv: gpu_csv.to_string_lossy().into_owned(),
     };
     let skip = s.skip_seconds;
     {
@@ -303,8 +314,19 @@ pub fn start(
                 run.stats = crate::read_stats(&log, skip);
                 run.log = log.to_string_lossy().into_owned();
             }
-            if let Some(st) = crate::read_csv_stats(&run.csv, &run.log, skip) {
-                run.stats = Some(st);
+            // The CSV is this run's only if it was made after the start (its name is
+            // new, and the runtime makes it new): else it is not used.
+            let ours = std::fs::metadata(&run.csv)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|t| t.as_secs() + 5 >= started);
+            match ours.then(|| crate::read_csv_stats(&run, skip)).flatten() {
+                Some(st) => run.stats = Some(st),
+                None => {
+                    run.csv.clear();
+                    run.note = "no per-frame CSV from this run: numbers from the log's per-second lines".into();
+                }
             }
             if let Ok(bytes) = std::fs::read(&run.log) {
                 run.crash = crate::runs::crash_of(&String::from_utf8_lossy(&bytes)).unwrap_or_default();

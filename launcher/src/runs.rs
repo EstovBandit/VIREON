@@ -15,6 +15,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Stats {
     /// Seconds covered by the lines used.
     pub seconds: f64,
@@ -32,6 +33,28 @@ pub struct Stats {
     pub preparing_ms: Option<f64>,
     pub gpu_ms: Option<f64>,
     pub frame_ms: Option<f64>,
+    /// From the per-frame CSV: the 95th percentile (ms).
+    pub p95_ms: f64,
+    /// The route the numbers are of, seconds from the CSV's first present, and whether it
+    /// was set by hand (else found: the gameplay stretch).
+    pub route_start_s: f64,
+    pub route_end_s: f64,
+    pub route_explicit: bool,
+    /// Frames inside the route with fewer than [`GAMEPLAY_DRAWS`] draws: kept, so a hitch
+    /// that drew little still counts.
+    pub low_draw_frames: u64,
+    /// The route's first seconds (cold shader cache, streaming in), counted apart.
+    pub entry_frames: u64,
+    pub entry_over_50: u64,
+    pub entry_over_100: u64,
+    pub entry_longest_ms: f64,
+    /// The CSV ended on a whole line (a run that crashed or was killed may not).
+    pub complete: bool,
+    /// From the GPU timing CSV, over the route's frames: the median card time of a frame
+    /// (ms), the frames that had any, and the timed lists the card never finished writing.
+    pub gpu_p50_ms: Option<f64>,
+    pub gpu_frames: u64,
+    pub gpu_incomplete: u64,
 }
 
 impl Stats {
@@ -75,6 +98,12 @@ pub struct Run {
     /// The log says the GPU device was lost (a GPU crash), with what Windows called it.
     #[serde(default)]
     pub crash: String,
+    /// The route set by hand, seconds from the CSV's first present (`None`: found).
+    #[serde(default)]
+    pub route: Option<(f64, f64)>,
+    /// The GPU timing CSV the runtime wrote (`VICTORY_GPU_CSV`), if any.
+    #[serde(default)]
+    pub gpu_csv: String,
 }
 
 /// What a play log says of a lost GPU device: `None` if it says nothing of one.
@@ -171,6 +200,18 @@ fn account(line: &str) -> Option<Account> {
     Some((stamp_seconds(line), ms, preparing, gpu))
 }
 
+/// Means of the log's frame-account lines: ms a frame, preparing, on the GPU (whatever other
+/// lines the log has).
+fn account_means(log: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let all: Vec<Account> = log.lines().filter_map(account).collect();
+    if all.is_empty() {
+        return (None, None, None);
+    }
+    let n = all.len() as f64;
+    let mean = |f: fn(&Account) -> f64| Some(all.iter().map(f).sum::<f64>() / n);
+    (mean(|a| a.1), mean(|a| a.2), mean(|a| a.3))
+}
+
 /// The numbers of a play log, leaving out its first `skip` seconds of frame lines.
 pub fn analyse(log: &str, skip: f64) -> Option<Stats> {
     let mut seconds: Vec<Second> = Vec::new();
@@ -232,6 +273,9 @@ pub fn analyse(log: &str, skip: f64) -> Option<Stats> {
         frame_ms: mean(&|a| a.1),
         preparing_ms: mean(&|a| a.2),
         gpu_ms: mean(&|a| a.3),
+        // From the log's per-second lines: no route, no per-frame CSV.
+        complete: true,
+        ..Stats::default()
     })
 }
 
@@ -239,47 +283,203 @@ pub fn analyse(log: &str, skip: f64) -> Option<Stats> {
 /// 2026-12-01 menu ran over 500 fps with four draws a frame).
 pub const GAMEPLAY_DRAWS: u64 = 500;
 
-/// The numbers of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws`, `VICTORY_BENCH_CSV`):
-/// exact percentiles of real presents, gameplay frames only, the first `skip` seconds left
-/// out. The frame-account line's preparing and card times come from `log`, if given.
-pub fn analyse_csv(csv: &str, skip: f64, log: Option<&str>) -> Option<Stats> {
-    let mut ms: Vec<f64> = Vec::new();
-    let mut seconds = 0.0;
+/// One row of the per-frame CSV: present number, ms since the first, frame time, draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Present {
+    pub frame: u64,
+    pub elapsed_ms: f64,
+    pub frame_ms: f64,
+    pub draws: u64,
+    /// The title's presents so far when this one was shown (the fifth column; the host's
+    /// own count where an older runtime wrote four).
+    pub title_frame: u64,
+}
+
+/// The rows of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws`), and whether it ended on
+/// a whole line.
+pub fn presents(csv: &str) -> (Vec<Present>, bool) {
+    let mut rows = Vec::new();
     for line in csv.lines().skip(1) {
-        let mut f = line.split(',');
-        let (_, elapsed, frame, draws) = (f.next()?, f.next()?, f.next()?, f.next()?);
-        let (Ok(elapsed), Ok(frame), Ok(draws)) = (elapsed.parse::<f64>(), frame.parse::<f64>(), draws.trim().parse::<u64>()) else {
-            continue;
-        };
-        if elapsed < skip * 1000.0 || draws < GAMEPLAY_DRAWS {
+        let f: Vec<&str> = line.split(',').collect();
+        if !(4..=5).contains(&f.len()) {
             continue;
         }
-        ms.push(frame);
-        seconds += frame / 1000.0;
+        if let (Ok(frame), Ok(elapsed_ms), Ok(frame_ms), Ok(draws)) =
+            (f[0].parse(), f[1].parse(), f[2].parse(), f[3].trim().parse())
+        {
+            let title_frame = f.get(4).and_then(|t| t.trim().parse().ok()).unwrap_or(frame);
+            rows.push(Present { frame, elapsed_ms, frame_ms, draws, title_frame });
+        }
     }
-    if ms.len() < 2 || seconds <= 0.0 {
+    (rows, csv.ends_with('\n'))
+}
+
+/// The gameplay stretch of a run (ms from the first present): from the first present that
+/// begins two seconds of which nine in ten frames have [`GAMEPLAY_DRAWS`] draws or more, to
+/// the last present with that many. Menus and loading screens before and after are out;
+/// everything between is in, whatever it drew.
+pub fn auto_route(rows: &[Present]) -> Option<(f64, f64)> {
+    let end = rows.iter().rev().find(|r| r.draws >= GAMEPLAY_DRAWS)?.elapsed_ms;
+    let mut j = 0;
+    let mut heavy = 0usize;
+    for i in 0..rows.len() {
+        while j < rows.len() && rows[j].elapsed_ms < rows[i].elapsed_ms + 2000.0 {
+            heavy += usize::from(rows[j].draws >= GAMEPLAY_DRAWS);
+            j += 1;
+        }
+        let n = j - i;
+        if n >= 10 && heavy * 10 >= n * 9 && rows[i].draws >= GAMEPLAY_DRAWS {
+            return (rows[i].elapsed_ms < end).then_some((rows[i].elapsed_ms, end));
+        }
+        heavy -= usize::from(rows[i].draws >= GAMEPLAY_DRAWS);
+    }
+    None
+}
+
+/// Card time per presented frame from a GPU timing CSV (`frame,kind,queue,gpu_us,complete`,
+/// `VICTORY_GPU_CSV`): a list recorded after the title's `k`-th present belongs to its
+/// frame `k + 1`, the per-frame CSV's row whose `title_frame` is `k + 1`. Lists of every kind are summed but `pipeline`, which are
+/// parts of lists. Also the timed lists never completed.
+pub fn gpu_per_frame(csv: &str) -> (std::collections::BTreeMap<u64, f64>, u64) {
+    let mut per = std::collections::BTreeMap::new();
+    let mut incomplete = 0;
+    for line in csv.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        if f.len() != 5 || f[1] == "pipeline" {
+            continue;
+        }
+        let Ok(frame) = f[0].parse::<u64>() else { continue };
+        match (f[4].trim(), f[3].parse::<f64>()) {
+            ("1", Ok(us)) => *per.entry(frame + 1).or_insert(0.0) += us / 1000.0,
+            _ => incomplete += 1,
+        }
+    }
+    (per, incomplete)
+}
+
+/// The numbers of a per-frame CSV over its route (`route`, or [`auto_route`]): exact
+/// percentiles of real presents, every frame of the route counted whatever it drew; the
+/// route's first `entry` seconds (cold caches) counted apart. The frame-account line's
+/// preparing and card times come from `log`, the card time per frame from `gpu`.
+pub fn analyse_csv(csv: &str, entry: f64, log: Option<&str>, route: Option<(f64, f64)>, gpu: Option<&str>) -> Option<Stats> {
+    let (rows, complete) = presents(csv);
+    let explicit = route.is_some();
+    let (start, end) = match route {
+        Some((a, b)) => (a * 1000.0, b * 1000.0),
+        None => auto_route(&rows)?,
+    };
+    let in_route: Vec<&Present> = rows.iter().filter(|r| r.elapsed_ms >= start && r.elapsed_ms <= end).collect();
+    let warm_from = start + entry * 1000.0;
+    let (entry_rows, warm): (Vec<&Present>, Vec<&Present>) = in_route.iter().partition(|r| r.elapsed_ms < warm_from);
+    if warm.len() < 2 {
+        return None;
+    }
+    let mut ms: Vec<f64> = warm.iter().map(|r| r.frame_ms).collect();
+    let seconds: f64 = ms.iter().sum::<f64>() / 1000.0;
+    if seconds <= 0.0 {
         return None;
     }
     let frames = ms.len() as u64;
-    let over = |t: f64| ms.iter().filter(|&&x| x > t).count() as u64;
-    let (over_50, over_100) = (over(50.0), over(100.0));
+    let over = |v: &[f64], t: f64| v.iter().filter(|&&x| x > t).count() as u64;
+    let (over_50, over_100) = (over(&ms, 50.0), over(&ms, 100.0));
     let longest = ms.iter().copied().fold(0.0, f64::max);
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
-    let account = log.and_then(|l| analyse(l, skip));
+    let entry_ms: Vec<f64> = entry_rows.iter().map(|r| r.frame_ms).collect();
+    let account = log.map(account_means);
+    let (gpu_p50_ms, gpu_frames, gpu_incomplete) = match gpu.map(gpu_per_frame) {
+        Some((per, incomplete)) => {
+            let mut g: Vec<f64> = warm.iter().filter_map(|r| per.get(&r.title_frame).copied()).collect();
+            g.sort_by(f64::total_cmp);
+            let p50 = (!g.is_empty()).then(|| g[(g.len() - 1) / 2]);
+            (p50, g.len() as u64, incomplete)
+        }
+        None => (None, 0, 0),
+    };
     Some(Stats {
         seconds,
         frames,
         avg_fps: frames as f64 / seconds,
         median_ms: at(0.5),
+        p95_ms: at(0.95),
         p99_ms: at(0.99),
         longest_ms: longest,
         over_50,
         over_100,
-        preparing_ms: account.as_ref().and_then(|a| a.preparing_ms),
-        gpu_ms: account.as_ref().and_then(|a| a.gpu_ms),
-        frame_ms: account.as_ref().and_then(|a| a.frame_ms),
+        preparing_ms: account.and_then(|a| a.1),
+        gpu_ms: account.and_then(|a| a.2),
+        frame_ms: account.and_then(|a| a.0),
+        route_start_s: start / 1000.0,
+        route_end_s: end / 1000.0,
+        route_explicit: explicit,
+        low_draw_frames: warm.iter().filter(|r| r.draws < GAMEPLAY_DRAWS).count() as u64,
+        entry_frames: entry_ms.len() as u64,
+        entry_over_50: over(&entry_ms, 50.0),
+        entry_over_100: over(&entry_ms, 100.0),
+        entry_longest_ms: entry_ms.iter().copied().fold(0.0, f64::max),
+        complete,
+        gpu_p50_ms,
+        gpu_frames,
+        gpu_incomplete,
     })
+}
+
+/// What a play log says beside the frame times, for a trial's summary.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LogCounters {
+    /// Means of the "refreshes per frame, taken apart" lines (ms or counts per frame):
+    /// clean checks ms, ranges checked, clean ranges, updates ms (threads' sum), updates,
+    /// texture refreshes ms (threads' sum), texture refreshes, wait for the parallel passes ms.
+    pub refresh: Option<[f64; 8]>,
+    /// The highest "the card's own N MB in use" of the "memory now" lines.
+    pub vram_peak_mb: Option<f64>,
+    /// Mean draws or dispatches dropped per frame (no host pipeline yet, or left out).
+    pub dropped_per_frame: Option<f64>,
+    pub crash: Option<String>,
+}
+
+/// The numbers of `text` in order (digits, one dot).
+fn numbers(text: &str) -> Vec<f64> {
+    text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .filter(|w| !w.is_empty() && *w != ".")
+        .filter_map(|w| w.parse().ok())
+        .collect()
+}
+
+pub fn log_counters(log: &str) -> LogCounters {
+    let mut sums = [0.0; 8];
+    let mut lines = 0.0;
+    let mut vram: Option<f64> = None;
+    let (mut dropped, mut frames_lines) = (0.0, 0.0);
+    for line in log.lines() {
+        if let Some(at) = line.find("refreshes per frame, taken apart") {
+            // After the switch's value: the eight numbers in the order printed.
+            let tail = &line[at..];
+            let tail = tail.find("):").map_or(tail, |i| &tail[i + 2..]);
+            let n = numbers(tail);
+            if n.len() >= 8 {
+                for (s, v) in sums.iter_mut().zip(n) {
+                    *s += v;
+                }
+                lines += 1.0;
+            }
+        } else if line.contains("memory now:") {
+            if let Some(mb) = number_before(line, " MB in use of a budget") {
+                vram = Some(vram.map_or(mb, |v: f64| v.max(mb)));
+            }
+        } else if line.contains(" ms/frame (")
+            && let Some(d) = number_after(line, "dropped ")
+        {
+            dropped += d;
+            frames_lines += 1.0;
+        }
+    }
+    LogCounters {
+        refresh: (lines > 0.0).then(|| sums.map(|s| s / lines)),
+        vram_peak_mb: vram,
+        dropped_per_frame: (frames_lines > 0.0).then(|| dropped / frames_lines),
+        crash: crash_of(log),
+    }
 }
 
 /// `(b - a) / a` as a signed percentage, with whether the change is for the better.
@@ -320,26 +520,74 @@ mod tests {
         assert_eq!(warm.bound(), "CPU");
     }
 
-    #[test]
-    fn the_frame_csv_gives_exact_gameplay_percentiles() {
-        let mut csv = String::from("frame,elapsed_ms,frame_ms,draws\n");
-        // A menu at 2 ms a frame with 4 draws, then gameplay at 33 ms with one 120 ms hitch.
+    fn csv_of(rows: &[(f64, u64)]) -> String {
+        let mut csv = String::from("frame,elapsed_ms,frame_ms,draws,title_frame\n");
         let mut t = 0.0;
-        for i in 0..1000 {
-            t += 2.0;
-            csv.push_str(&format!("{i},{t:.3},2.000,4\n"));
-        }
-        for i in 0..300 {
-            let ms = if i == 150 { 120.0 } else { 33.0 };
+        for (i, &(ms, draws)) in rows.iter().enumerate() {
             t += ms;
-            csv.push_str(&format!("{},{t:.3},{ms:.3},4000\n", 1000 + i));
+            // The title's count runs 100 ahead of the host's, as when the log opened late.
+            csv.push_str(&format!("{},{t:.3},{ms:.3},{draws},{}\n", i + 1, i + 101));
         }
-        let st = analyse_csv(&csv, 0.0, None).unwrap();
-        assert_eq!(st.frames, 300);
-        assert_eq!((st.median_ms, st.over_50, st.over_100, st.longest_ms), (33.0, 1, 1, 120.0));
-        assert!((st.avg_fps - 300.0 / (299.0 * 0.033 + 0.12)).abs() < 1e-6);
-        // Leaving out the first 5 s keeps only later gameplay frames.
-        assert!(analyse_csv(&csv, 5.0, None).unwrap().frames < 300);
+        csv
+    }
+
+    /// A menu, then gameplay with a hitch that drew little: the route starts at gameplay,
+    /// and the hitch counts though it drew only 4 times.
+    #[test]
+    fn the_route_keeps_a_low_draw_hitch() {
+        let mut rows: Vec<(f64, u64)> = vec![(2.0, 4); 1000];
+        rows.extend(std::iter::repeat_n((33.0, 4000), 150));
+        rows.push((180.0, 4)); // a hitch on a loading frame inside the route
+        rows.extend(std::iter::repeat_n((33.0, 4000), 150));
+        let csv = csv_of(&rows);
+        let st = analyse_csv(&csv, 0.0, None, None, None).unwrap();
+        assert_eq!(st.frames, 301);
+        assert_eq!((st.over_100, st.longest_ms, st.low_draw_frames), (1, 180.0, 1));
+        assert!((st.route_start_s - 2.033).abs() < 1e-3, "{}", st.route_start_s);
+        assert!(st.complete && !st.route_explicit);
+        // The first 6 s of the route counted apart: the hitch ends 5.13 s in, so it is entry.
+        let warm = analyse_csv(&csv, 6.0, None, None, None).unwrap();
+        assert!(warm.frames < 301 && warm.entry_frames + warm.frames == 301);
+        assert_eq!((warm.entry_over_100, warm.over_100), (1, 0));
+        // With 5 s it is warm gameplay.
+        assert_eq!(analyse_csv(&csv, 5.0, None, None, None).unwrap().over_100, 1);
+        // A route by hand.
+        let hand = analyse_csv(&csv, 0.0, None, Some((3.0, 6.0)), None).unwrap();
+        assert!(hand.route_explicit && hand.frames < 120);
+        // Cut off mid-line (a crash): counted, and said to be incomplete.
+        let cut = &csv[..csv.len() - 3];
+        assert!(!analyse_csv(cut, 0.0, None, None, None).unwrap().complete);
+    }
+
+    #[test]
+    fn gpu_time_goes_to_the_frame_that_presented_it() {
+        let csv = csv_of(&vec![(33.0, 4000); 60]);
+        // Lists recorded while frame k was prepared: presented as frame k + 1.
+        let mut gpu = String::from("frame,kind,queue,gpu_us,complete\n");
+        for k in 100..160 {
+            gpu.push_str(&format!("{k},lists,direct,20000,1\n{k},sync,direct,2000,1\n{k},pipeline,direct,9999,1\n"));
+        }
+        gpu.push_str("107,lists,direct,,0\n");
+        let st = analyse_csv(&csv, 0.0, None, Some((0.0, 10.0)), Some(&gpu)).unwrap();
+        assert_eq!(st.gpu_p50_ms, Some(22.0));
+        assert_eq!(st.gpu_incomplete, 1);
+        assert_eq!(st.gpu_frames, 60);
+    }
+
+    #[test]
+    fn log_counters_read_the_split_memory_and_drops() {
+        let log = "\
+t INFO victory_gpu::host: refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS=1): clean checks 1.50 ms for 5281 ranges, 4289 of them clean; updates 6.00 ms (threads' sum) for 992 ranges; texture refreshes beside them 3.00 ms (threads' sum) for 30; the submitting thread waited 2.00 ms for the parallel passes
+t INFO victory_gpu::host: refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS=1): clean checks 0.50 ms for 4000 ranges, 3000 of them clean; updates 4.00 ms (threads' sum) for 800 ranges; texture refreshes beside them 1.00 ms (threads' sum) for 10; the submitting thread waited 1.00 ms for the parallel passes
+t INFO victory_gpu::host: memory now: committed 22132 MB, the card's own 7973 MB in use of a budget of 8848 MB, the PC's shared with the card 5753 MB in use
+t INFO victory_gpu::host: memory now: committed 22870 MB, the card's own 8104 MB in use of a budget of 8915 MB, the PC's shared with the card 5955 MB in use
+t INFO victory_gpu::host: 26.9 fps, 37.2 ms/frame (27.1 preparing: copies 12.9 ms 41.8 MB, textures 1.3 ms 34.9 MB; 6.2 on the GPU; 0.8 copying back 0.1 MB), 1609 draws/frame, dropped 3 draws or dispatches (2 being made)
+";
+        let c = log_counters(log);
+        assert_eq!(c.refresh, Some([1.0, 4640.5, 3644.5, 5.0, 896.0, 2.0, 20.0, 1.5]));
+        assert_eq!(c.vram_peak_mb, Some(8104.0));
+        assert_eq!(c.dropped_per_frame, Some(3.0));
+        assert_eq!(c.crash, None);
     }
 
     #[test]
