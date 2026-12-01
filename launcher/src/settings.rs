@@ -206,6 +206,16 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; audit 4.3 item 3 (host.rs late_met)",
     },
     Experiment {
+        id: "settle_unlocked",
+        title: "Settle without the submission lock",
+        switches: &[("VICTORY_SETTLE_UNLOCKED", "1")],
+        risk: Risk::Medium,
+        what: "A wait for GPU results to land (a present, a fence, a memory value) no longer holds the lock \
+               the submitting thread needs, so it keeps preparing the next frame meanwhile. The submitting \
+               thread is the measured bottleneck. Upstream switch, off by default, no game result recorded.",
+        source: "audit 4.2 (host.rs settle_unlocked)",
+    },
+    Experiment {
         id: "staging_idle",
         title: "Release texture staging sooner (RAM)",
         switches: &[("VICTORY_STAGING_IDLE_MS", "3000")],
