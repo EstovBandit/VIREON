@@ -87,6 +87,115 @@ impl RangeSet {
     }
 }
 
+/// Adds `[from, to)` to `runs` (sorted, disjoint, half-open), joining it with every run it
+/// overlaps or lies within `gap` bytes of. Runs farther apart than `gap` stay apart, so a
+/// refresh of two distant reads does not cover (and look at, and copy) the bytes between
+/// them. Allocation-free when the run joins an existing one; `runs` is the caller's
+/// reusable storage.
+pub fn push_run(runs: &mut Vec<(usize, usize)>, from: usize, to: usize, gap: usize) {
+    if from >= to {
+        return;
+    }
+    // Fast path: most refreshes of a copy come in address order, next to the last run.
+    if let Some(last) = runs.last_mut() {
+        if from >= last.0 && from <= last.1.saturating_add(gap) {
+            last.1 = last.1.max(to);
+            return;
+        }
+        if from > last.1.saturating_add(gap) {
+            runs.push((from, to));
+            return;
+        }
+    }
+    // The first run whose end (plus gap) reaches `from`.
+    let i = runs.partition_point(|&(_, e)| e.saturating_add(gap) < from);
+    let mut j = i;
+    let (mut lo, mut hi) = (from, to);
+    while j < runs.len() && runs[j].0 <= hi.saturating_add(gap) {
+        lo = lo.min(runs[j].0);
+        hi = hi.max(runs[j].1);
+        j += 1;
+    }
+    runs.splice(i..j, [(lo, hi)]);
+}
+
+/// Whether `[from, to)` lies inside one run of `runs` (sorted, disjoint).
+pub fn runs_cover(runs: &[(usize, usize)], from: usize, to: usize) -> bool {
+    let i = runs.partition_point(|&(_, e)| e < to);
+    runs.get(i).is_some_and(|&(a, b)| a <= from && to <= b)
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::{push_run, runs_cover};
+
+    const KB: usize = 1024;
+
+    /// Two reads at both ends of a 174 MB buffer, the bytes between them dirty: the runs
+    /// stay two, and the dirty gap is not covered (so not looked at or copied for them).
+    #[test]
+    fn distant_reads_keep_a_dirty_gap_out() {
+        let mut runs = Vec::new();
+        push_run(&mut runs, 0, 4 * KB, 64 * KB);
+        push_run(&mut runs, 174 << 20, (174 << 20) + 256, 64 * KB);
+        assert_eq!(runs, vec![(0, 4 * KB), (174 << 20, (174 << 20) + 256)]);
+        assert!(!runs_cover(&runs, 64 * KB, 128 * KB));
+        assert_eq!(runs.iter().map(|r| r.1 - r.0).sum::<usize>(), 4 * KB + 256);
+    }
+
+    #[test]
+    fn near_and_overlapping_runs_join() {
+        let mut runs = Vec::new();
+        push_run(&mut runs, 100, 200, 16);
+        push_run(&mut runs, 210, 300, 16); // within the gap
+        push_run(&mut runs, 1000, 1100, 16);
+        push_run(&mut runs, 150, 1050, 16); // bridges both
+        assert_eq!(runs, vec![(100, 1100)]);
+        push_run(&mut runs, 5000, 5001, 16);
+        push_run(&mut runs, 0, 10, 16); // before everything, out of order
+        assert_eq!(runs, vec![(0, 10), (100, 1100), (5000, 5001)]);
+        assert!(runs_cover(&runs, 120, 1100) && !runs_cover(&runs, 120, 1101) && !runs_cover(&runs, 10, 11));
+    }
+
+    /// Against a bitmap: every byte asked for is covered, and nothing is covered that is
+    /// farther than `gap` from a byte asked for.
+    #[test]
+    fn runs_cover_what_was_asked_and_no_more_than_the_gaps() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed as usize
+        };
+        for gap in [0, 3, 40] {
+            for _ in 0..300 {
+                let (mut runs, mut asked) = (Vec::new(), vec![false; 2000]);
+                for _ in 0..30 {
+                    let a = next() % 1990;
+                    let b = a + 1 + next() % 10;
+                    push_run(&mut runs, a, b, gap);
+                    asked[a..b].iter_mut().for_each(|x| *x = true);
+                }
+                assert!(runs.windows(2).all(|w| w[0].1 + gap < w[1].0), "{runs:?}");
+                for (i, &was) in asked.iter().enumerate() {
+                    let covered = runs.iter().any(|&(a, b)| a <= i && i < b);
+                    if was {
+                        assert!(covered);
+                    }
+                    if covered && !was {
+                        // A covered byte not asked for lies in a joined gap: asked bytes on
+                        // both sides within `gap`.
+                        let left = (i.saturating_sub(gap)..i).any(|k| asked[k]);
+                        let right = (i + 1..(i + 1 + gap).min(2000)).any(|k| asked[k]);
+                        assert!(left && right, "byte {i} covered for nothing (gap {gap})");
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::RangeSet;

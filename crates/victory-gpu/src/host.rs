@@ -812,11 +812,71 @@ pub(crate) fn before_send(queue: &ID3D12CommandQueue) {
     let Some(Some((_, fence))) = LATER.get() else { return };
     // SAFETY: our fence and a live queue.
     unsafe {
-        if fence.GetCompletedValue() < asked {
-            let _ = queue.Wait(fence, asked);
+        let completed = fence.GetCompletedValue();
+        if completed != u64::MAX {
+            RESIDENCY_SEEN.fetch_max(completed, Ordering::Relaxed);
+        }
+        if completed < asked {
+            let waited = queue.Wait(fence, asked);
             LATER_STATS[5].fetch_add(1, Ordering::Relaxed);
+            let kind = queue.GetDesc().Type.0;
+            note_residency_wait(queue.as_raw() as usize, kind, asked, completed, waited.as_ref().err().map(|e| e.code().0));
+            if let Err(e) = waited {
+                tracing::error!(
+                    queue = format_args!("{:#x}", queue.as_raw() as usize),
+                    kind,
+                    requested = asked,
+                    completed,
+                    hr = format_args!("{:#010x}", e.code().0),
+                    "a queue's wait for new memory to be resident was refused (VICTORY_RESIDENT_LATER): \
+                     lists sent after it may read memory not yet paged in"
+                );
+            }
         }
     }
+}
+
+/// The highest completed value of the residency fence seen before a device
+/// loss (after one, every fence reads `u64::MAX`).
+static RESIDENCY_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The last queue waits on the residency fence, newest last: queue, its type
+/// (0 direct, 1 bundle, 2 compute, 3 copy), the value asked, the value
+/// completed when it was asked, the wait's refusal (HRESULT) if any, and when
+/// ([`now_us`]). Read by [`removal_context`]: a GPU hang with the newest wait
+/// above every completed value seen points at a paging signal that never came.
+static RESIDENCY_WAITS: Mutex<std::collections::VecDeque<(usize, i32, u64, u64, Option<i32>, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+
+fn note_residency_wait(queue: usize, kind: i32, asked: u64, completed: u64, refused: Option<i32>) {
+    let mut waits = RESIDENCY_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    if waits.len() >= 8 {
+        waits.pop_front();
+    }
+    waits.push_back((queue, kind, asked, completed, refused, now_us()));
+}
+
+/// [`RESIDENCY_WAITS`] for the device-lost report; empty when none were made.
+fn residency_waits_note(now: u64) -> String {
+    use std::fmt::Write;
+    let waits = RESIDENCY_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    if waits.is_empty() {
+        return String::new();
+    }
+    let mut text = format!(
+        "; residency fence (VICTORY_RESIDENT_LATER): last asked {}, highest completed seen {}; the last queue waits on it:",
+        ASKED.load(Ordering::Relaxed),
+        RESIDENCY_SEEN.load(Ordering::Relaxed)
+    );
+    for &(queue, kind, asked, completed, refused, at) in waits.iter() {
+        let _ = write!(
+            text,
+            " [{:.1} ms before: queue {queue:#x} type {kind}, asked {asked}, completed then {completed}{}]",
+            now.saturating_sub(at) as f64 / 1000.0,
+            refused.map_or(String::new(), |hr| format!(", refused {hr:#010x}"))
+        );
+    }
+    text
 }
 
 /// Times, microseconds and the longest of [`resident`].
@@ -1229,6 +1289,7 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
+    text.push_str(&residency_waits_note(now));
     let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
@@ -13533,6 +13594,30 @@ impl Split {
 /// line, in every build: what its submissions spent where (the parts add up
 /// to the first number; refreshes and copies are inside the lists' steps),
 /// and its time after each sending.
+/// The refresh bucket taken apart ([`REFRESH_SPLIT`]), per frame.
+fn refresh_split_line(frames: f64) {
+    let v: [u64; 8] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
+    if v.iter().all(|&n| n == 0) {
+        return;
+    }
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let per = |n: u64| n as f64 / frames;
+    tracing::info!(
+        "refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS={}): clean checks {:.2} ms for {:.0} ranges, {:.0} of them clean; \
+         updates {:.2} ms (threads' sum) for {:.0} ranges; texture refreshes beside them {:.2} ms (threads' sum) for {:.0}; \
+         the submitting thread waited {:.2} ms for the parallel passes",
+        if exact_runs().is_some() { "1" } else { "0" },
+        ms(v[0]),
+        per(v[1]),
+        per(v[2]),
+        ms(v[3]),
+        per(v[4]),
+        ms(v[5]),
+        per(v[6]),
+        ms(v[7])
+    );
+}
+
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
@@ -13778,6 +13863,59 @@ struct Batch {
     gpu_writes_seen: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     declared: Vec<Declared>,
     declared_at: ByCopy<usize>,
+    /// With [`exact_runs`]: the exact runs of each pending refresh, beside
+    /// `refreshes` (same index; `refreshes` keeps the hull).
+    exact: Vec<Vec<(usize, usize)>>,
+    /// With [`exact_runs`]: the runs of copies refreshed in front of the
+    /// steps (`ahead` keeps the hulls only `refresh_ahead` refreshes whole).
+    ahead_runs: ByCopy<Vec<(usize, usize)>>,
+    /// With [`exact_runs`]: the exact runs of each entry of `spans`.
+    span_runs: Vec<Vec<(usize, usize)>>,
+    /// With [`exact_runs`]: the front's runs per copy while they are made.
+    front_runs: Vec<(usize, Vec<(usize, usize)>)>,
+    /// Emptied run lists, kept for the next ones (no allocation per refresh).
+    spare_runs: Vec<Vec<(usize, usize)>>,
+}
+
+/// `VICTORY_EXACT_RUNS=1` (VIREON; off by default): a submission's refreshes
+/// of a host copy are kept as the exact runs the lists asked for, joined only
+/// where they overlap or lie within `VICTORY_EXACT_RUNS_GAP_KB` (64) of each
+/// other, instead of one span from the lowest byte any list read to the
+/// highest. The clean check (`Shadow::nothing_new_with`, a walk of every
+/// 4 KiB page's epoch), the write-watch asking, and for memory that is not
+/// write-watched the copy itself, all cost the span's length: two reads at the
+/// ends of the 174 MB heap made the check walk 44,500 pages. Upstream PR 3650
+/// (happyrain01, RTX 3080) measured the same spans naming 9.55 GB a frame, of
+/// which 9.50 GB was unchanged. Refreshes in front of the steps, those flushed
+/// among them, and the submission's one asking take the runs; the refreshes
+/// ahead of shader writes (`refresh_ahead`) keep their span, which they
+/// refresh whole. Bytes in a gap that no list asked for are no longer brought
+/// up to date as a side effect: `VICTORY_UPCOPY_CHECK=1` in a separate run
+/// says whether anything read them anyway. The gap in bytes, if on.
+fn exact_runs() -> Option<usize> {
+    static GAP: OnceLock<Option<usize>> = OnceLock::new();
+    *GAP.get_or_init(|| {
+        if !std::env::var_os("VICTORY_EXACT_RUNS").is_some_and(|v| v == "1") {
+            return None;
+        }
+        let kb = std::env::var("VICTORY_EXACT_RUNS_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(64);
+        tracing::info!(gap_kb = kb, "a submission's refreshes of a copy are its exact runs, not their span (VICTORY_EXACT_RUNS=1)");
+        Some(kb << 10)
+    })
+}
+
+/// Since the last frame-rate line, the refresh bucket taken apart (VIREON):
+/// nanoseconds of clean checks, how many, how many found nothing to copy;
+/// nanoseconds of updates (summed over the threads that ran them) and how
+/// many; nanoseconds of texture refreshes run beside them (summed over
+/// threads) and how many; and the wall time of the parallel passes, which is
+/// what the submitting thread waits for while the threads run.
+static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+fn note_clean_checks(started: std::time::Instant, checks: usize, clean: usize) {
+    REFRESH_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    REFRESH_SPLIT[1].fetch_add(checks as u64, Ordering::Relaxed);
+    REFRESH_SPLIT[2].fetch_add(clean as u64, Ordering::Relaxed);
 }
 
 thread_local! {
@@ -14002,6 +14140,57 @@ fn front_spans_into(
     spans.retain(|s| s.1 < s.2);
 }
 
+/// [`front_spans_into`] with each copy's exact runs ([`exact_runs`]): into
+/// `out`, `(copy, from, to)` once per run (a copy may come several times),
+/// runs joined where they overlap or lie within `gap`. The same rule for what
+/// counts: a refresh in front of a part's first giving of the copy to shaders.
+/// `per` and `pool` are reusable storage.
+fn front_runs_into(
+    steps: impl Iterator<Item = Touch>,
+    gap: usize,
+    at: &mut ByCopy<usize>,
+    per: &mut Vec<(usize, Vec<(usize, usize)>)>,
+    given: &mut Vec<u32>,
+    out: &mut Vec<(usize, usize, usize)>,
+    pool: &mut Vec<Vec<(usize, usize)>>,
+) {
+    at.clear();
+    for (_, mut v) in per.drain(..) {
+        v.clear();
+        pool.push(v);
+    }
+    given.clear();
+    out.clear();
+    let (mut part, mut last) = (1, usize::MAX);
+    let mut slot = |copy: usize, at: &mut ByCopy<usize>, per: &mut Vec<(usize, Vec<(usize, usize)>)>, given: &mut Vec<u32>| {
+        *at.entry(copy).or_insert_with(|| {
+            per.push((copy, pool.pop().unwrap_or_default()));
+            given.push(0);
+            per.len() - 1
+        })
+    };
+    for step in steps {
+        match step {
+            Touch::Refresh(copy, from, to) => {
+                let i = if per.get(last).is_some_and(|p| p.0 == copy) { last } else { slot(copy, at, per, given) };
+                last = i;
+                if given[i] != part {
+                    vireon_nexus::ranges::push_run(&mut per[i].1, from, to, gap);
+                }
+            }
+            Touch::Write(copy) => {
+                let i = slot(copy, at, per, given);
+                given[i] = part;
+            }
+            Touch::Part => part += 1,
+            Touch::Title | Touch::Nothing => {}
+        }
+    }
+    for (copy, runs) in per.iter() {
+        out.extend(runs.iter().map(|&(a, b)| (*copy, a, b)));
+    }
+}
+
 /// What a step is to the copies' refreshes, for [`written_spans`].
 enum Touch {
     /// A refresh of a copy (by address), from, to.
@@ -14046,6 +14235,45 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
 #[cfg(test)]
 mod written_spans_tests {
     use super::{Touch, front_spans, split, written_spans};
+
+    fn front_runs(steps: Vec<Touch>, gap: usize) -> Vec<(usize, usize, usize)> {
+        let (mut at, mut per, mut given, mut out, mut pool) = Default::default();
+        super::front_runs_into(steps.into_iter(), gap, &mut at, &mut per, &mut given, &mut out, &mut pool);
+        out
+    }
+
+    /// The exact runs lie inside the spans, cover every refresh the spans
+    /// count, and leave out a far gap the spans take.
+    #[test]
+    fn front_runs_take_what_the_spans_take_without_the_far_gaps() {
+        use Touch::{Part, Refresh, Write};
+        let steps = || {
+            vec![
+                Refresh(1, 0, 16),
+                Refresh(1, 1 << 20, (1 << 20) + 16),
+                Refresh(2, 100, 200),
+                Write(2),
+                Refresh(2, 5000, 6000), // after the giving: not in front
+                Part,
+                Refresh(2, 7000, 7100), // a new part: in front again
+                Write(3),
+                Refresh(3, 10, 20),
+            ]
+        };
+        let spans = front_spans(steps().into_iter());
+        let runs = front_runs(steps(), 64);
+        for &(copy, a, b) in &runs {
+            assert!(spans.iter().any(|&(c, x, y)| c == copy && x <= a && b <= y), "{copy} {a} {b} outside {spans:?}");
+        }
+        assert!(runs.contains(&(1, 0, 16)) && runs.contains(&(1, 1 << 20, (1 << 20) + 16)));
+        assert!(!runs.iter().any(|&(c, a, b)| c == 1 && a < 1 << 19 && b > 1 << 19), "the far gap of copy 1 is not taken");
+        assert!(!runs.iter().any(|&(c, a, _)| c == 2 && a == 5000));
+        assert!(runs.contains(&(2, 7000, 7100)) && runs.contains(&(2, 100, 200)));
+        assert!(!runs.iter().any(|&(c, ..)| c == 3), "copy 3 was given to shaders before its refresh");
+        // With a gap as wide as the copy, one run per copy, as the spans.
+        let wide = front_runs(steps(), usize::MAX / 2);
+        assert_eq!(wide.iter().filter(|r| r.0 == 1).count(), 1);
+    }
 
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
@@ -14176,7 +14404,29 @@ impl Batch {
         self.gpu_writes_seen.clear();
         self.declared.clear();
         self.declared_at.clear();
+        let mut lists: Vec<Vec<(usize, usize)>> = std::mem::take(&mut self.exact);
+        lists.append(&mut std::mem::take(&mut self.span_runs));
+        lists.extend(self.ahead_runs.drain().map(|(_, v)| v));
+        lists.extend(self.front_runs.drain(..).map(|(_, v)| v));
+        self.recycle_runs(lists);
         SPARE_BATCH.set(Some(self));
+    }
+
+    /// Empty run lists back to [`Batch::spare_runs`], a bounded number of them.
+    fn recycle_runs(&mut self, lists: impl IntoIterator<Item = Vec<(usize, usize)>>) {
+        for mut v in lists {
+            if self.spare_runs.len() >= 8192 {
+                break;
+            }
+            v.clear();
+            self.spare_runs.push(v);
+        }
+    }
+
+    fn fresh_runs(&mut self, first: (usize, usize)) -> Vec<(usize, usize)> {
+        let mut v = self.spare_runs.pop().unwrap_or_default();
+        v.push(first);
+        v
     }
 
     fn note_gpu_write(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) -> bool {
@@ -14207,6 +14457,9 @@ impl Batch {
     fn copy_spans(&mut self, runs: &[&HostList]) {
         self.spans.clear();
         self.spans_at.clear();
+        let gap = exact_runs();
+        let lists = std::mem::take(&mut self.span_runs);
+        self.recycle_runs(lists);
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {
@@ -14224,6 +14477,10 @@ impl Batch {
                         std::collections::hash_map::Entry::Vacant(place) => {
                             place.insert(self.spans.len());
                             self.spans.push((shadow.clone(), from, to));
+                            if gap.is_some() {
+                                let v = self.spare_runs.pop().unwrap_or_default();
+                                self.span_runs.push(v);
+                            }
                             self.spans.len() - 1
                         }
                     }
@@ -14231,6 +14488,9 @@ impl Batch {
                 last = (key, at);
                 let span = &mut self.spans[at];
                 (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                if let Some(gap) = gap {
+                    vireon_nexus::ranges::push_run(&mut self.span_runs[at], from, to, gap);
+                }
             }
         }
     }
@@ -14248,16 +14508,54 @@ impl Batch {
         if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
             return;
         }
+        let gap = exact_runs();
+        if gap.is_some() && self.ahead_runs.get(&key).is_some_and(|runs| vireon_nexus::ranges::runs_cover(runs, address, end)) {
+            return;
+        }
         match self.index.get(&key) {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
                 (r.1, r.2) = (r.1.min(address), r.2.max(end));
+                if let Some(gap) = gap {
+                    vireon_nexus::ranges::push_run(&mut self.exact[at], address, end, gap);
+                }
             }
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push((shadow.clone(), address, end));
+                if gap.is_some() {
+                    let runs = self.fresh_runs((address, end));
+                    self.exact.push(runs);
+                }
             }
         }
+    }
+
+    /// One pending refresh done: the clean check, then the update if it found
+    /// something to copy (timed apart, [`REFRESH_SPLIT`]).
+    fn refresh_one(shadow: &crate::shadow::Shadow, from: usize, to: usize) {
+        let checking = std::time::Instant::now();
+        let clean = crate::watch::light() && shadow.nothing_new(from, to - from);
+        note_clean_checks(checking, 1, usize::from(clean));
+        if !clean {
+            Self::update(shadow, from, to);
+        }
+    }
+
+    /// With [`exact_runs`]: `refreshes` as one entry per exact run (the same
+    /// copy may come several times; its updates serialise on its own lock).
+    fn expand_exact(&mut self) {
+        let hulls = std::mem::take(&mut self.refreshes);
+        let mut exact = std::mem::take(&mut self.exact);
+        let mut expanded = Vec::with_capacity(hulls.len());
+        for ((shadow, _, _), runs) in hulls.into_iter().zip(exact.iter()) {
+            for &(a, b) in runs {
+                expanded.push((shadow.clone(), a, b));
+            }
+        }
+        self.recycle_runs(exact.drain(..));
+        self.exact = exact;
+        self.refreshes = expanded;
     }
 
     /// Before shaders are given a range of `shadow`'s copy: its pending
@@ -14267,6 +14565,9 @@ impl Batch {
         // is in front of all the steps was, up to here.)
         if !self.front {
             self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            if let Some(runs) = self.ahead_runs.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) {
+                self.recycle_runs([runs]);
+            }
         }
         if self.refreshes.is_empty() {
             return;
@@ -14275,13 +14576,20 @@ impl Batch {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
+        let runs = exact_runs().is_some().then(|| self.exact.swap_remove(at));
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.0) as usize, at);
         }
         let started = std::time::Instant::now();
-        if !(crate::watch::light() && shadow.nothing_new(from, to - from)) {
-            Self::update(&shadow, from, to);
+        match runs {
+            Some(runs) => {
+                for &(a, b) in &runs {
+                    Self::refresh_one(&shadow, a, b);
+                }
+                self.recycle_runs([runs]);
+            }
+            None => Self::refresh_one(&shadow, from, to),
         }
         let ns = started.elapsed().as_nanos() as u64;
         SPLIT[6].fetch_add(ns, Ordering::Relaxed);
@@ -14294,6 +14602,8 @@ impl Batch {
         let started = std::time::Instant::now();
         let _one = crate::timeline::span("a copy's refresh");
         let copied = shadow.update(from, to - from);
+        REFRESH_SPLIT[3].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_SPLIT[4].fetch_add(1, Ordering::Relaxed);
         let us = started.elapsed().as_micros() as u64;
         #[cfg(feature = "diagnostics")]
         crate::copystat::range(from, to - from, us, 0);
@@ -14313,6 +14623,8 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        let lists: Vec<_> = self.ahead_runs.drain().map(|(_, v)| v).collect();
+        self.recycle_runs(lists);
         self.textures.clear();
     }
 
@@ -14345,12 +14657,27 @@ impl Batch {
                 }
             }
         }
-        front_spans_into(
-            self.touches.drain(..),
-            &mut self.front_at,
-            &mut self.front_spans,
-            &mut self.front_given,
-        );
+        match exact_runs() {
+            Some(gap) => {
+                let mut pool = std::mem::take(&mut self.spare_runs);
+                front_runs_into(
+                    self.touches.drain(..),
+                    gap,
+                    &mut self.front_at,
+                    &mut self.front_runs,
+                    &mut self.front_given,
+                    &mut self.front_spans,
+                    &mut pool,
+                );
+                self.spare_runs = pool;
+            }
+            None => front_spans_into(
+                self.touches.drain(..),
+                &mut self.front_at,
+                &mut self.front_spans,
+                &mut self.front_given,
+            ),
+        }
         self.refresh_front_spans(&mut due, |staging| staging.memory().1, &|staging| staging.refresh());
     }
 
@@ -14386,6 +14713,8 @@ impl Batch {
             // record `self.ahead`, and filter lock-free in a single pass with
             // zero `Arc<Shadow>` clones and zero scratch `Vec` allocations.
             let ahead_snap = &self.ahead_snap;
+            let checking = std::time::Instant::now();
+            let exact = exact_runs().is_some();
             for (key, from, to) in self.front_spans.drain(..) {
                 let Some(&span_idx) = self.spans_at.get(&key) else {
                     continue;
@@ -14394,16 +14723,23 @@ impl Batch {
                     continue;
                 };
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                if exact {
+                    let runs = self.ahead_runs.entry(key).or_insert_with(|| self.spare_runs.pop().unwrap_or_default());
+                    vireon_nexus::ranges::push_run(runs, from, to, 0);
+                } else {
+                    self.ahead.insert(key, (from, to));
+                }
                 if !shadow.nothing_new_with(ahead_snap, from, to - from) {
                     self.front_dirty.push((span_idx, from, to));
                 }
             }
+            note_clean_checks(checking, all, all - self.front_dirty.len());
             let skipped = (all - self.front_dirty.len()) as u64;
             if skipped != 0 {
                 FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
             }
         } else {
+            let exact = exact_runs().is_some();
             for (key, from, to) in self.front_spans.drain(..) {
                 let Some(&span_idx) = self.spans_at.get(&key) else {
                     continue;
@@ -14412,17 +14748,25 @@ impl Batch {
                     continue;
                 }
                 all += 1;
-                self.ahead.insert(key, (from, to));
+                if exact {
+                    let runs = self.ahead_runs.entry(key).or_insert_with(|| self.spare_runs.pop().unwrap_or_default());
+                    vireon_nexus::ranges::push_run(runs, from, to, 0);
+                } else {
+                    self.ahead.insert(key, (from, to));
+                }
                 self.front_dirty.push((span_idx, from, to));
             }
+            let checking = std::time::Instant::now();
             if parallel_sift {
                 sift_indexed(&mut self.front_dirty, &self.spans, &self.ahead_snap);
+                note_clean_checks(checking, all, all - self.front_dirty.len());
             } else {
                 let mut same = crate::shadow::nothing_new_all(
                     self.front_dirty.iter().map(|&(idx, from, to)| (&*self.spans[idx].0, from, to)),
                 )
                 .into_iter();
                 self.front_dirty.retain(|_| !same.next().unwrap_or(false));
+                note_clean_checks(checking, all, all - self.front_dirty.len());
                 let skipped = (all - self.front_dirty.len()) as u64;
                 if skipped != 0 {
                     FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
@@ -14461,11 +14805,15 @@ impl Batch {
         let dirty = &self.front_dirty;
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
+        let wall = std::time::Instant::now();
         crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
+                    let texturing = std::time::Instant::now();
                     refresh_due(&due[job]);
+                    REFRESH_SPLIT[5].fetch_add(texturing.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    REFRESH_SPLIT[6].fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
                 let start = ci * chunk;
@@ -14475,6 +14823,7 @@ impl Batch {
                 }
             }
         });
+        REFRESH_SPLIT[7].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
@@ -14630,6 +14979,9 @@ impl Batch {
         if self.refreshes.is_empty() {
             return;
         }
+        if exact_runs().is_some() {
+            self.expand_exact();
+        }
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
         let _flush = crate::timeline::span("refreshes of copies");
         self.flush_all();
@@ -14661,6 +15013,7 @@ impl Batch {
                 let ahead_snap = &self.ahead_snap;
                 self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(ahead_snap, *from, *to - *from));
             }
+            note_clean_checks(started, all, all - self.refreshes.len());
             crate::cores::log::note(crate::cores::log::COPIES, started.elapsed().as_micros() as u64);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let skipped = (all - self.refreshes.len()) as u64;
@@ -14730,12 +15083,18 @@ impl Batch {
                 }
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
+                let wall = std::time::Instant::now();
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
-                        if check_noop && shadow.nothing_new_with(ahead_snap, *from, *to - *from) {
-                            noops += 1;
-                            continue;
+                        if check_noop {
+                            let checking = std::time::Instant::now();
+                            let clean = shadow.nothing_new_with(ahead_snap, *from, *to - *from);
+                            note_clean_checks(checking, 1, usize::from(clean));
+                            if clean {
+                                noops += 1;
+                                continue;
+                            }
                         }
                         Self::update(shadow, *from, *to);
                     }
@@ -14743,6 +15102,7 @@ impl Batch {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
+                REFRESH_SPLIT[7].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -16446,6 +16806,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         submit_split_line(frames);
+        refresh_split_line(frames);
         fresh_open_line(frames);
         crate::mesh_rest::line(frames);
         crate::heap_marks::line(frames);

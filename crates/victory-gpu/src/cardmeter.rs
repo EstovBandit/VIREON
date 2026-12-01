@@ -79,8 +79,9 @@ struct Meter {
     /// Ticks a second of the queue's clock.
     frequency: u64,
     next: u32,
-    /// Pairs recorded and not read yet: place, kind, when recorded.
-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant)>,
+    /// Pairs recorded and not read yet: place, kind, when recorded, and the
+    /// frame being prepared when recorded (`crate::queue::frame_count`).
+    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -202,7 +203,7 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     }
     let pair = m.next;
     m.next = (m.next + 1) % PAIRS;
-    m.pending.push_back((pair, kind, std::time::Instant::now()));
+    m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::frame_count()));
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
     Span(pair)
@@ -291,6 +292,45 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
     ((end - begin) as u128 * 1_000_000 / frequency as u128).min(10_000_000) as u64
 }
 
+/// `VICTORY_GPU_CSV=<path>` (VIREON; unset: none): every timed list as
+/// `frame,kind,queue,gpu_us,complete`, the frame being the one prepared when
+/// the list was recorded (`crate::queue::frame_count`), the queue the one the
+/// meter's lists go to (the host's direct queue). A pair the card never wrote,
+/// or wrote out of order, is a row with `complete` 0 and no time, so an
+/// incomplete capture is counted apart instead of vanishing. The file is made
+/// new (never overwritten): one per run.
+fn gpu_csv(frame: u64, kind: Kind, us: Option<u64>) {
+    use std::io::Write;
+    static FILE: Mutex<Option<Option<std::io::BufWriter<std::fs::File>>>> = Mutex::new(None);
+    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    let out = file.get_or_insert_with(|| {
+        let path = std::env::var_os("VICTORY_GPU_CSV")?;
+        let made = std::fs::File::create_new(&path).and_then(|f| {
+            let mut w = std::io::BufWriter::new(f);
+            writeln!(w, "frame,kind,queue,gpu_us,complete")?;
+            Ok(w)
+        });
+        made.inspect_err(|e| tracing::warn!(path = %std::path::Path::new(&path).display(), error = %e, "no GPU timing CSV"))
+            .ok()
+    });
+    let Some(w) = out else { return };
+    let kind = match kind {
+        Kind::Sync => "sync",
+        Kind::Check => "check",
+        Kind::Lists => "lists",
+        Kind::Pipeline => "pipeline",
+    };
+    let written = match us {
+        Some(us) => writeln!(w, "{frame},{kind},direct,{us},1"),
+        None => writeln!(w, "{frame},{kind},direct,,0"),
+    };
+    if written.is_err() {
+        *file = Some(None);
+    } else if frame.is_multiple_of(64) {
+        let _ = w.flush();
+    }
+}
+
 /// The pairs recorded long enough ago are read and added to the totals the
 /// frame-rate line prints ([`line`]). Called once a frame.
 pub(crate) fn collect() {
@@ -302,7 +342,7 @@ pub(crate) fn collect() {
         return;
     };
     let now = std::time::Instant::now();
-    while let Some(&(pair, kind, at)) = m.pending.front() {
+    while let Some(&(pair, kind, at, frame)) = m.pending.front() {
         if now.duration_since(at) < AFTER {
             break;
         }
@@ -314,9 +354,12 @@ pub(crate) fn collect() {
             (p.read_volatile(), p.add(1).read_volatile())
         };
         if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
+            // Never written since it was last read: its list did not run (yet).
+            gpu_csv(frame, kind, None);
             continue;
         }
         let us = micros(begin, end, m.frequency);
+        gpu_csv(frame, kind, (begin != 0 && end >= begin).then_some(us));
         match kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);

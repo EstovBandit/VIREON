@@ -24,7 +24,9 @@ impl FrameLog {
 
     fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws")?;
+        // `title_frame`: the title's presents so far (`crate::queue::presented`), which
+        // `VICTORY_GPU_CSV`'s rows name their lists by (VIREON).
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws,title_frame")?;
         Ok(Self {
             file,
             start: now,
@@ -40,9 +42,10 @@ impl FrameLog {
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
         writeln!(
             self.file,
-            "{},{elapsed:.3},{ms:.3},{}",
+            "{},{elapsed:.3},{ms:.3},{},{}",
             self.frame,
-            drawn.saturating_sub(self.drawn)
+            drawn.saturating_sub(self.drawn),
+            crate::queue::presented()
         )?;
         if self.frame.is_multiple_of(16) {
             self.file.flush()?;
@@ -71,7 +74,7 @@ mod tests {
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
-            "frame,elapsed_ms,frame_ms,draws\n1,12.000,12.000,4\n2,27.000,15.000,5\n"
+            "frame,elapsed_ms,frame_ms,draws,title_frame\n1,12.000,12.000,4,0\n2,27.000,15.000,5,0\n"
         );
     }
 }
