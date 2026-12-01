@@ -1124,9 +1124,15 @@ impl Module {
                                 if c2 & valid == 0 {
                                     return Some(self.k(ty, bits, 0));
                                 }
-                                if c2 & valid == valid {
-                                    return Some(other);
-                                }
+                                // Not `(x >>u s) & m => x >>u s` where `m` keeps every bit the
+                                // shift leaves, though it is exact: with it physics hair was
+                                // drawn as long spikes on every card since v2026.11.30.01
+                                // (upstream #4187; bisected to this one rule in upstream PR
+                                // #4567, which found no gain from it). It made
+                                // `LegacyF16ToF32(and(lshr x, 16), 65535)` and
+                                // `LegacyF16ToF32(lshr x, 16)` one call for the later passes;
+                                // the driver's compiler folds the mask itself. VIREON keeps
+                                // the mask.
                             }
                             if let Some((x, c1)) = self.bin_with_const(other, Bin::Or) {
                                 if c1 & c2 == c2 {
@@ -5197,7 +5203,9 @@ mod tests {
         assert_eq!(st[0][0], k0, "(x << 2) & 3 => 0");
         assert!(matches!(inst_op(st[0][1]), Op::Bin(Bin::Shl, a, s) if a == x && s == k2));
         assert_eq!(st[1][0], k0, "(x >>u 24) & 0xFF00_0000 => 0");
-        assert!(matches!(inst_op(st[1][1]), Op::Bin(Bin::LShr, a, s) if a == x && s == k24));
+        // (x >>u 24) & 0xFF keeps its mask (the hair fold, upstream #4567).
+        assert!(matches!(inst_op(st[1][1]), Op::Bin(Bin::And, s, c)
+            if c == m_ff && matches!(inst_op(s), Op::Bin(Bin::LShr, a, k) if a == x && k == k24)));
         assert_eq!(st[2][0], k0, "(x & 3) >>u 2 => 0");
         assert!(matches!(inst_op(st[2][1]), Op::Bin(Bin::LShr, a, s) if a == x && s == k2));
         assert_eq!(st[3][0], k0, "(x & 0xFF00_0000) << 24 => 0");

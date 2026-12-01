@@ -16633,12 +16633,17 @@ impl Meter {
                     }
                 }
                 let first_full = crate::draw::HEAP_TEXTURES_FIRST_FULL.swap(0, Ordering::Relaxed);
-                let [allow, explicit, no_memory, allowance_off, filled, whole] =
+                let [allow, explicit, no_memory, allowance_off, filled, whole, keep_free, fit_resident] =
                     crate::resource::first_upload_reasons();
                 tracing::info!(
                     "first host textures admitted just over the room line in the last 5 seconds: {first_full}; \
                      first-upload room decisions: {allow} allowed, {explicit} refused by an explicit byte limit, {no_memory} without memory info, \
-                     {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget"
+                     {allowance_off} with the allowance off, {filled} at the texture-copy ceiling, {whole} at the whole-card budget, \
+                     {keep_free} refused by the keep-free cap needing a new block (VICTORY_TEXTURE_KEEP_FREE_MB), \
+                     {fit_resident} let past that cap into free ranges of resident blocks (VICTORY_CAP_FREE_BLOCKS); \
+                     free in texture blocks {} MB, widest free range {} KB",
+                    crate::pool::texture_room() >> 20,
+                    crate::pool::texture_widest_free() >> 10
                 );
                 let [looks, mapped, same, staged, all, made, views] =
                     [0, 1, 2, 3, 4, 5, 6].map(|i| crate::draw::HEAP_TEXTURE_NANOS[i].swap(0, Ordering::Relaxed) / 1_000_000);

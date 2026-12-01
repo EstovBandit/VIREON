@@ -66,11 +66,13 @@ impl ReadStats {
 }
 
 /// Bytes to bring from the card to the CPU side, `(offset, len)` from the copy's start,
-/// sub-page aligned; `after` names the flight to wait for first, if any.
+/// sub-page aligned; `after` names, per queue, the last flight to wait for first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Landing {
     pub regions: Vec<(u64, u64)>,
-    pub after: Option<u64>,
+    /// `(queue, fence)`, one entry per queue, sorted by queue: the highest fence of that
+    /// queue that overwrites any covered sub-page.
+    pub after: Vec<(u32, u64)>,
 }
 
 impl Landing {
@@ -99,8 +101,8 @@ pub struct Counters {
 pub struct Ledger {
     size: u64,
     owed: RangeSet,
-    /// Owed sub-pages a queued flight overwrites whole, with that flight.
-    doomed: Vec<(u64, u64, u64)>,
+    /// Owed sub-pages a queued flight overwrites whole: `(start, end, queue, fence)`.
+    doomed: Vec<(u64, u64, u32, u64)>,
     sealed: RangeSet,
     touched: bool,
     pub stats: ReadStats,
@@ -135,6 +137,11 @@ impl Ledger {
     /// [`crate::subpiece::changed`] gives, piece 0 at the copy's start). Owed sub-pages
     /// written again were never landed: those copies are not made.
     pub fn flight_wrote(&mut self, flight: u64, pieces: &[(u64, u16)]) {
+        self.flight_wrote_on(0, flight, pieces);
+    }
+
+    /// [`Ledger::flight_wrote`] for a flight of `queue`.
+    pub fn flight_wrote_on(&mut self, queue: u32, flight: u64, pieces: &[(u64, u16)]) {
         for &(p, mask) in pieces {
             for s in (0..u64::from(SUBS)).filter(|s| mask & (1 << s) != 0) {
                 let at = p * PIECE + s * SUB;
@@ -147,20 +154,42 @@ impl Ledger {
                 self.owed.insert(at, (at + SUB).min(up(self.size)));
             }
         }
-        self.doomed.retain(|d| d.2 != flight);
+        self.doomed.retain(|d| (d.2, d.3) != (queue, flight));
     }
 
     /// A flight submitted, not yet landed, writes `[start, end)` whole (a copy's destination,
     /// a clear, a declared full overwrite). Owed sub-pages inside it are not landed ahead.
     pub fn will_overwrite(&mut self, flight: u64, start: u64, end: u64) {
+        self.will_overwrite_on(0, flight, start, end);
+    }
+
+    /// [`Ledger::will_overwrite`] for a flight of `queue`.
+    pub fn will_overwrite_on(&mut self, queue: u32, flight: u64, start: u64, end: u64) {
         let (a, b) = (up(start), down(end).min(self.size));
         if a < b {
-            self.doomed.push((a, b, flight));
+            self.doomed.push((a, b, queue, flight));
         }
     }
 
-    fn is_doomed(&self, at: u64) -> Option<u64> {
-        self.doomed.iter().find(|d| d.0 <= at && at + SUB <= d.1).map(|d| d.2)
+    fn is_doomed(&self, at: u64) -> bool {
+        self.doomed.iter().any(|d| d.0 <= at && at + SUB <= d.1)
+    }
+
+    /// Per queue, the highest fence that overwrites any sub-page of `regions`.
+    fn waits_for(&self, regions: &[(u64, u64)]) -> Vec<(u32, u64)> {
+        let mut after: Vec<(u32, u64)> = Vec::new();
+        for d in &self.doomed {
+            // Any sub-page of the regions inside the doomed range (sub-page aligned both).
+            if !regions.iter().any(|&(a, b)| a.max(d.0) + SUB <= b.min(d.1)) {
+                continue;
+            }
+            match after.iter_mut().find(|w| w.0 == d.2) {
+                Some(w) => w.1 = w.1.max(d.3),
+                None => after.push((d.2, d.3)),
+            }
+        }
+        after.sort_unstable();
+        after
     }
 
     /// What to land now: everything owed and not doomed while eager; nothing while lazy.
@@ -172,7 +201,7 @@ impl Ledger {
         for &(a, b) in self.owed.runs() {
             let mut at = a;
             while at < b {
-                if self.is_doomed(at).is_none() {
+                if !self.is_doomed(at) {
                     take.insert(at, at + SUB);
                 }
                 at += SUB;
@@ -181,29 +210,48 @@ impl Ledger {
         for &(a, b) in take.runs() {
             self.owed.remove(a, b);
         }
-        let l = Landing { regions: take.runs().iter().map(|&(a, b)| (a, b - a)).collect(), after: None };
+        let l = Landing { regions: take.runs().iter().map(|&(a, b)| (a, b - a)).collect(), after: Vec::new() };
         self.counters.landed_ahead += l.bytes();
         l
     }
 
-    /// The CPU (the title, a reader of ours, or a host call) is about to read or write
-    /// `[start, end)`: what must be landed first, and after which flight if a queued one
-    /// overwrites it (the access races that flight; landing the version after it is one of
-    /// the outcomes the console allows, and the only one that cannot tear).
-    pub fn before_cpu_access(&mut self, start: u64, end: u64) -> Landing {
+    /// What must be landed before the CPU (the title, a reader of ours, or a host call)
+    /// reads or writes `[start, end)`, and, per queue, the last flight to wait for first if a
+    /// queued one overwrites any of it (the access races that flight; landing the version
+    /// after it is one of the outcomes the console allows, and the only one that cannot
+    /// tear). Changes nothing: the bytes stay owed until [`Ledger::landed`] says the copy
+    /// was made, so a copy that fails is asked for again.
+    pub fn plan_cpu_access(&self, start: u64, end: u64) -> Landing {
         let (a, b) = (down(start), up(end).min(up(self.size)));
         let regions: Vec<(u64, u64)> = self.owed.within(a, b).collect();
         if regions.is_empty() {
             return Landing::default();
         }
+        let after = self.waits_for(&regions);
+        Landing { regions: regions.iter().map(|&(x, y)| (x, y - x)).collect(), after }
+    }
+
+    /// The copy of a [`Ledger::plan_cpu_access`] landing was made: its bytes are no
+    /// longer owed. Bytes a flight wrote again since the plan stay owed (they were
+    /// owed again by [`Ledger::flight_wrote`] after the plan; the landed copy may be
+    /// older than them only if the plan's `after` was not waited for).
+    pub fn landed(&mut self, l: &Landing) {
+        if l.regions.is_empty() {
+            return;
+        }
         self.touched = true;
         self.counters.touches += 1;
-        let after = regions.iter().filter_map(|&(x, y)| (x..y).step_by(SUB as usize).find_map(|s| self.is_doomed(s))).max();
-        for &(x, y) in &regions {
-            self.owed.remove(x, y);
+        for &(x, n) in &l.regions {
+            self.owed.remove(x, x + n);
         }
-        let l = Landing { regions: regions.iter().map(|&(x, y)| (x, y - x)).collect(), after };
         self.counters.landed_on_touch += l.bytes();
+    }
+
+    /// [`Ledger::plan_cpu_access`] and [`Ledger::landed`] at once, for a caller whose
+    /// copy cannot fail.
+    pub fn before_cpu_access(&mut self, start: u64, end: u64) -> Landing {
+        let l = self.plan_cpu_access(start, end);
+        self.landed(&l);
         l
     }
 
@@ -273,7 +321,73 @@ mod tests {
         let mut l = Ledger::new(PIECE, ReadClass::Lazy);
         l.flight_wrote(1, &[(0, 1)]);
         l.will_overwrite(7, 0, SUB);
-        assert_eq!(l.before_cpu_access(0, 4).after, Some(7));
+        assert_eq!(l.before_cpu_access(0, 4).after, vec![(0, 7)]);
+    }
+
+    /// Two adjacent owed sub-pages, overwritten by flights at fences 4 and 9: a CPU
+    /// access over both waits for 9, not the first one found.
+    #[test]
+    fn a_touch_waits_for_the_last_flight_over_every_page() {
+        let mut l = Ledger::new(PIECE, ReadClass::Lazy);
+        l.flight_wrote(1, &[(0, 0b11)]);
+        l.will_overwrite(4, 0, SUB);
+        l.will_overwrite(9, SUB, 2 * SUB);
+        let plan = l.plan_cpu_access(0, 2 * SUB);
+        assert_eq!(plan.regions, vec![(0, 2 * SUB)]);
+        assert_eq!(plan.after, vec![(0, 9)]);
+        // Only the first page: only fence 4.
+        assert_eq!(l.plan_cpu_access(0, 8).after, vec![(0, 4)]);
+        // Two flights over one page: the later.
+        l.will_overwrite(6, 0, SUB);
+        assert_eq!(l.plan_cpu_access(0, 8).after, vec![(0, 6)]);
+    }
+
+    #[test]
+    fn waits_are_kept_per_queue() {
+        let mut l = Ledger::new(PIECE, ReadClass::Lazy);
+        l.flight_wrote(1, &[(0, 0b111)]);
+        l.will_overwrite_on(0, 12, 0, SUB);
+        l.will_overwrite_on(1, 3, SUB, 2 * SUB);
+        l.will_overwrite_on(1, 5, 2 * SUB, 3 * SUB);
+        assert_eq!(l.plan_cpu_access(0, 3 * SUB).after, vec![(0, 12), (1, 5)]);
+        // A flight of queue 1 with fence 12 lands: queue 0's fence 12 still stands.
+        l.flight_wrote_on(1, 12, &[]);
+        assert_eq!(l.plan_cpu_access(0, SUB).after, vec![(0, 12)]);
+        l.flight_wrote_on(0, 12, &[]);
+        assert!(l.plan_cpu_access(0, SUB).after.is_empty());
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_the_bytes_owed_and_a_retry_lands_them() {
+        let mut l = Ledger::new(PIECE, ReadClass::Lazy);
+        l.flight_wrote(1, &[(0, 0b1)]);
+        let plan = l.plan_cpu_access(0, 16);
+        assert_eq!(plan.regions, vec![(0, SUB)]);
+        // The copy failed: nothing is called; the bytes are still owed and sealed.
+        assert!(l.owed().covers(0, SUB));
+        let (seal, _) = l.protection();
+        assert_eq!(seal, vec![(0, SUB)]);
+        // The retry plans the same and lands.
+        let retry = l.plan_cpu_access(0, 16);
+        assert_eq!(retry, plan);
+        l.landed(&retry);
+        assert!(l.owed().is_empty());
+        assert_eq!(l.counters.landed_on_touch, SUB);
+        // A CPU write after the landing needs nothing more.
+        assert!(l.plan_cpu_access(0, 4).is_empty());
+    }
+
+    /// Two views of the same allocation reach the same ledger (the runtime keys
+    /// ledgers by physical backing, not address): an access through either lands once.
+    #[test]
+    fn two_aliases_of_one_allocation_land_once() {
+        let mut l = Ledger::new(2 * PIECE, ReadClass::Lazy);
+        l.flight_wrote(1, &[(1, 1 << 2)]);
+        let at = PIECE + 2 * SUB;
+        let first = l.before_cpu_access(at + 100, at + 104); // through view A
+        assert_eq!(first.regions, vec![(at, SUB)]);
+        assert!(l.before_cpu_access(at, at + 8).is_empty()); // through view B: landed already
+        assert_eq!(l.counters.touches, 1);
     }
 
     #[test]

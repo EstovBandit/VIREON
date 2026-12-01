@@ -2597,8 +2597,54 @@ fn dynamic_texture_cap(memory: Option<[u64; 4]>) -> Option<u64> {
     }
     let [budget, used, ..] = memory?;
     let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
-    let others = used.saturating_sub(total);
-    Some(budget.saturating_sub(keep).saturating_sub(others))
+    let free_blocks = if cap_free_blocks() { crate::pool::texture_room() } else { 0 };
+    Some(dynamic_cap_from(budget, used, total, free_blocks, keep))
+}
+
+/// [`dynamic_texture_cap`] with its inputs passed in. `free_blocks`: bytes free
+/// inside texture blocks the card already holds (`pool::texture_room`).
+///
+/// VIREON: those bytes are in `used` but in no texture, so they were counted as
+/// "other" card memory and taken off the cap a second time. On an RTX 3080
+/// (2026-12-01, budget 9,048 MB, 9,170 MB in use, 2,344 MB in texture copies,
+/// 2,217 MB free in texture blocks) that left a cap of about 1.7 GB under the
+/// 2.3 GB the textures already held: 59,900 first uploads refused in five
+/// seconds, "refused by an explicit byte limit", and surfaces drawn without
+/// their textures, while 2.2 GB of texture memory stood empty.
+#[cfg(any(windows, test))]
+fn dynamic_cap_from(budget: u64, used: u64, textures: u64, free_blocks: u64, keep: u64) -> u64 {
+    let others = used.saturating_sub(textures).saturating_sub(free_blocks);
+    budget.saturating_sub(keep).saturating_sub(others)
+}
+
+/// Whether the dynamic texture cap leaves free texture-block bytes out of the
+/// other card memory it charges (VIREON; on by default,
+/// `VICTORY_CAP_FREE_BLOCKS=0`: as before), and lets a first upload past the
+/// cap when it fits a free range of a block the card already holds: that
+/// upload commits no new card memory ([`room_for_first_upload`]).
+#[cfg(windows)]
+fn cap_free_blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CAP_FREE_BLOCKS").is_none_or(|v| v != "0"))
+}
+
+/// [`crate::pool::texture_widest_free`], looked at again at most every 20 ms:
+/// it walks every block's ranges under the pool's lock, and first uploads are
+/// asked about tens of thousands of times in five seconds.
+#[cfg(windows)]
+fn widest_free_recent() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static WIDEST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let at = AT.load(Relaxed);
+    if at != 0 && now.saturating_sub(at) < 20 {
+        return WIDEST.load(Relaxed);
+    }
+    let widest = crate::pool::texture_widest_free();
+    WIDEST.store(widest, Relaxed);
+    AT.store(now.max(1), Relaxed);
+    widest
 }
 
 fn first_upload_allowance_mb() -> u64 {
@@ -2649,9 +2695,17 @@ pub(crate) fn room_for_first_upload(memory: Option<[u64; 4]>, reserve: u64) -> b
     if let Some(cap) = dynamic_texture_cap(memory) {
         let total = HOST_TEXTURES[1].load(std::sync::atomic::Ordering::Relaxed);
         if total.saturating_add(reserve) > cap {
-            FIRST_UPLOAD_REASONS[FirstUpload::ExplicitBudget as usize]
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return false;
+            // One that fits a free range of a block the card holds takes no
+            // new card memory: the reserve the cap keeps is not touched by it
+            // (VIREON, `VICTORY_CAP_FREE_BLOCKS`).
+            if cap_free_blocks() && reserve <= widest_free_recent() {
+                FIRST_UPLOAD_REASONS[FirstUpload::FitResident as usize]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                FIRST_UPLOAD_REASONS[FirstUpload::KeepFree as usize]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return false;
+            }
         }
     }
     // One look at the free part of the texture heaps: the same bytes are
@@ -2697,12 +2751,19 @@ pub(crate) enum FirstUpload {
     /// The title's whole card use, including render targets and buffer
     /// copies, plus this upload, reached the card's budget.
     WholeCard,
+    /// The dynamic cap (`VICTORY_TEXTURE_KEEP_FREE_MB`) held it back, and it
+    /// would have needed a new texture block. Counted with `ExplicitBudget`
+    /// before VIREON split the two.
+    KeepFree,
+    /// Past the dynamic cap, but let through: it fits a free range of a block
+    /// the card already holds (not a refusal; the checks after it still run).
+    FitResident,
 }
 
 /// Counters for the first-upload decisions since the last frame-rate line.
 #[cfg(windows)]
-pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+pub(crate) static FIRST_UPLOAD_REASONS: [std::sync::atomic::AtomicU64; 8] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 8];
 
 /// The decision [`room_for_first_upload`] makes, with every input passed in
 /// so it can be replayed against a log line in a test.
@@ -2805,7 +2866,7 @@ fn first_upload_headroom_from(
 
 /// Takes the first-upload decision counters for the frame-rate line.
 #[cfg(windows)]
-pub(crate) fn first_upload_reasons() -> [u64; 6] {
+pub(crate) fn first_upload_reasons() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
     FIRST_UPLOAD_REASONS
         .iter()
@@ -9315,5 +9376,30 @@ float4 lit() : SV_Target { return 1.0; }
             assert_eq!((footprint.Footprint.Width, footprint.Footprint.Height), (16, 16));
         }
         assert!(host_target(texture.0, 4).is_none(), "beyond both planes");
+    }
+}
+
+#[cfg(test)]
+mod vireon_cap_tests {
+    use super::dynamic_cap_from;
+
+    const MB: u64 = 1 << 20;
+
+    /// The RTX 3080 line of 2026-12-01: with free texture-block bytes charged as
+    /// other memory the cap fell under what the textures already held, so no
+    /// first upload could pass; without, there is room for 1.5 GB more.
+    #[test]
+    fn free_texture_blocks_are_not_other_memory() {
+        let (budget, used, textures, free) = (9048 * MB, 9170 * MB, 2344 * MB, 2217 * MB);
+        let keep = 512 * MB;
+        let before = dynamic_cap_from(budget, used, textures, 0, keep);
+        assert!(before < textures, "the old cap, {} MB, was already under the textures", before / MB);
+        let after = dynamic_cap_from(budget, used, textures, free, keep);
+        assert_eq!(after, (9048 - 512 - (9170 - 2344 - 2217)) * MB);
+        assert!(after > textures + 1024 * MB);
+        // Nothing free in the blocks: the same cap as before.
+        assert_eq!(dynamic_cap_from(budget, used, textures, 0, keep), before);
+        // Never below zero, whatever the inputs.
+        assert_eq!(dynamic_cap_from(1000 * MB, 9000 * MB, 0, 0, keep), 0);
     }
 }

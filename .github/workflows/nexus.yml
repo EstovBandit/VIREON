@@ -5,7 +5,7 @@ name: NEXUS
 # the existing compare tests beside them, and the shader cache's tests.
 on:
   push:
-    paths: ["crates/vireon-nexus/**", "crates/victory-gpu/**", ".github/workflows/nexus.yml"]
+    paths: ["crates/vireon-nexus/**", "crates/victory-gpu/**", "crates/victory-shader/**", ".github/workflows/nexus.yml"]
   workflow_dispatch:
 
 permissions:
@@ -27,4 +27,6 @@ jobs:
       - name: Sub-page compare on WARP, and the compare tests beside it
         env:
           VIREON_REQUIRE_WARP: "1"
-        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare warp_card_compare shader_cache --nocapture
+        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare warp_card_compare shader_cache vireon_cap_tests first_upload --nocapture
+      - name: Shader translator (the hair fold)
+        run: cargo test --locked -p victory-shader --lib -- bitcode::opt
