@@ -73,6 +73,11 @@ pub struct Landing {
     /// `(queue, fence)`, one entry per queue, sorted by queue: the highest fence of that
     /// queue that overwrites any covered sub-page.
     pub after: Vec<(u32, u64)>,
+    /// The producer version of each sub-page planned, `(offset, version)`, sorted: a
+    /// completion clears a sub-page only if no newer write came since ([`Ledger::landed`]).
+    pub versions: Vec<(u64, u64)>,
+    /// Planned ahead of any CPU access ([`Ledger::plan_landing`]), not for one.
+    pub ahead: bool,
 }
 
 impl Landing {
@@ -94,6 +99,8 @@ pub struct Counters {
     pub touches: u64,
     /// Owed bytes written again by the card before anyone read them: copies never made.
     pub superseded: u64,
+    /// Bytes a completed landing did not clear because a newer write came after its plan.
+    pub kept_newer: u64,
 }
 
 /// One host copy's owed bytes.
@@ -101,6 +108,12 @@ pub struct Counters {
 pub struct Ledger {
     size: u64,
     owed: RangeSet,
+    /// The version of the write that made each owed sub-page owed, by offset. Versions
+    /// count writes in the order they were reported, whatever queue or fence they came
+    /// from, so two queues with fence values of their own cannot be confused.
+    versions: std::collections::BTreeMap<u64, u64>,
+    /// The last version given out.
+    version: u64,
     /// Owed sub-pages a queued flight overwrites whole: `(start, end, queue, fence)`.
     doomed: Vec<(u64, u64, u32, u64)>,
     sealed: RangeSet,
@@ -121,6 +134,8 @@ impl Ledger {
         Ledger {
             size,
             owed: RangeSet::new(),
+            versions: std::collections::BTreeMap::new(),
+            version: 0,
             doomed: Vec::new(),
             sealed: RangeSet::new(),
             touched: false,
@@ -142,6 +157,8 @@ impl Ledger {
 
     /// [`Ledger::flight_wrote`] for a flight of `queue`.
     pub fn flight_wrote_on(&mut self, queue: u32, flight: u64, pieces: &[(u64, u16)]) {
+        self.version += 1;
+        let version = self.version;
         for &(p, mask) in pieces {
             for s in (0..u64::from(SUBS)).filter(|s| mask & (1 << s) != 0) {
                 let at = p * PIECE + s * SUB;
@@ -152,6 +169,7 @@ impl Ledger {
                     self.counters.superseded += SUB;
                 }
                 self.owed.insert(at, (at + SUB).min(up(self.size)));
+                self.versions.insert(at, version);
             }
         }
         self.doomed.retain(|d| (d.2, d.3) != (queue, flight));
@@ -193,7 +211,8 @@ impl Ledger {
     }
 
     /// What to land now: everything owed and not doomed while eager; nothing while lazy.
-    pub fn landing(&mut self) -> Landing {
+    /// Changes nothing: [`Ledger::landed`] clears what the copy brought, once it has.
+    pub fn plan_landing(&self) -> Landing {
         if self.stats.class == ReadClass::Lazy {
             return Landing::default();
         }
@@ -207,12 +226,21 @@ impl Ledger {
                 at += SUB;
             }
         }
-        for &(a, b) in take.runs() {
-            self.owed.remove(a, b);
-        }
-        let l = Landing { regions: take.runs().iter().map(|&(a, b)| (a, b - a)).collect(), after: Vec::new() };
-        self.counters.landed_ahead += l.bytes();
+        let regions: Vec<(u64, u64)> = take.runs().iter().map(|&(a, b)| (a, b - a)).collect();
+        Landing { versions: self.versions_of(&regions), regions, after: Vec::new(), ahead: true }
+    }
+
+    /// [`Ledger::plan_landing`] and [`Ledger::landed`] at once, for a caller whose copy
+    /// cannot fail.
+    pub fn landing(&mut self) -> Landing {
+        let l = self.plan_landing();
+        self.landed(&l);
         l
+    }
+
+    /// The versions of the owed sub-pages in `regions`.
+    fn versions_of(&self, regions: &[(u64, u64)]) -> Vec<(u64, u64)> {
+        regions.iter().flat_map(|&(a, n)| self.versions.range(a..a + n).map(|(&k, &v)| (k, v))).collect()
     }
 
     /// What must be landed before the CPU (the title, a reader of ours, or a host call)
@@ -228,7 +256,8 @@ impl Ledger {
             return Landing::default();
         }
         let after = self.waits_for(&regions);
-        Landing { regions: regions.iter().map(|&(x, y)| (x, y - x)).collect(), after }
+        let regions: Vec<(u64, u64)> = regions.iter().map(|&(x, y)| (x, y - x)).collect();
+        Landing { versions: self.versions_of(&regions), regions, after, ahead: false }
     }
 
     /// The copy of a [`Ledger::plan_cpu_access`] landing was made: its bytes are no
@@ -239,12 +268,27 @@ impl Ledger {
         if l.regions.is_empty() {
             return;
         }
-        self.touched = true;
-        self.counters.touches += 1;
-        for &(x, n) in &l.regions {
-            self.owed.remove(x, x + n);
+        if !l.ahead {
+            self.touched = true;
+            self.counters.touches += 1;
         }
-        self.counters.landed_on_touch += l.bytes();
+        // Only the sub-pages still at the version the plan saw: one a flight wrote again
+        // since stays owed, and is planned again with its new version.
+        let mut brought = 0;
+        for &(at, version) in &l.versions {
+            if self.versions.get(&at) == Some(&version) {
+                self.versions.remove(&at);
+                self.owed.remove(at, (at + SUB).min(up(self.size)));
+                brought += SUB;
+            } else {
+                self.counters.kept_newer += SUB;
+            }
+        }
+        if l.ahead {
+            self.counters.landed_ahead += brought;
+        } else {
+            self.counters.landed_on_touch += brought;
+        }
     }
 
     /// [`Ledger::plan_cpu_access`] and [`Ledger::landed`] at once, for a caller whose
@@ -388,6 +432,54 @@ mod tests {
         assert_eq!(first.regions, vec![(at, SUB)]);
         assert!(l.before_cpu_access(at, at + 8).is_empty()); // through view B: landed already
         assert_eq!(l.counters.touches, 1);
+    }
+
+    /// Two queues with fence values of their own write the same sub-page; a landing planned
+    /// between the writes completes after the second: it must not clear the newer bytes.
+    #[test]
+    fn an_old_completion_never_clears_a_newer_write() {
+        let mut l = Ledger::new(PIECE, ReadClass::Lazy);
+        l.flight_wrote_on(0, 4, &[(0, 0b11)]); // queue 0, fence 4
+        let plan = l.plan_cpu_access(0, 2 * SUB);
+        assert_eq!(plan.regions, vec![(0, 2 * SUB)]);
+        l.flight_wrote_on(1, 2, &[(0, 0b01)]); // queue 1, a lower fence of its own, later
+        l.landed(&plan);
+        // Sub-page 1 came with the plan; sub-page 0 was written again: still owed.
+        assert!(l.owed().covers(0, SUB) && !l.owed().covers(SUB, 2 * SUB));
+        assert_eq!(l.counters.kept_newer, SUB);
+        let again = l.plan_cpu_access(0, 2 * SUB);
+        assert_eq!(again.regions, vec![(0, SUB)]);
+        l.landed(&again);
+        assert!(l.owed().is_empty());
+    }
+
+    /// Eager landings are planned and completed too: one that fails leaves everything owed,
+    /// and one completed late keeps what was written meanwhile.
+    #[test]
+    fn a_failed_or_late_eager_landing_keeps_what_it_did_not_bring() {
+        let mut l = Ledger::new(PIECE, ReadClass::Eager);
+        l.flight_wrote(1, &[(0, 0b111)]);
+        let plan = l.plan_landing();
+        assert_eq!(plan.regions, vec![(0, 3 * SUB)]);
+        // The copy failed: nothing is cleared.
+        assert!(l.owed().covers(0, 3 * SUB));
+        l.flight_wrote(2, &[(0, 0b010)]);
+        l.landed(&plan);
+        assert_eq!(l.owed().runs(), &[(SUB, 2 * SUB)]);
+        assert_eq!((l.counters.landed_ahead, l.counters.kept_newer), (2 * SUB, SUB));
+        assert_eq!(l.counters.touches, 0, "a landing ahead is not a CPU touch");
+    }
+
+    /// A plan completed twice (a retry after a timeout that did land) changes nothing more.
+    #[test]
+    fn completing_a_plan_twice_is_harmless() {
+        let mut l = Ledger::new(PIECE, ReadClass::Lazy);
+        l.flight_wrote(1, &[(0, 1)]);
+        let plan = l.plan_cpu_access(0, 8);
+        l.landed(&plan);
+        l.flight_wrote(2, &[(0, 1)]);
+        l.landed(&plan);
+        assert!(l.owed().covers(0, SUB), "the second completion of an old plan cleared a newer write");
     }
 
     #[test]
