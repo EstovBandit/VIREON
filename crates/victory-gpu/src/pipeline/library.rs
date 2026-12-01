@@ -1023,37 +1023,81 @@ pub(crate) fn pipeline(
         }
         Err(e) => e,
     };
-    // Compiled outside any lock: compiles take up to seconds.
-    let pso = {
-        let Some(_permit) = crate::compilemem::begin(name) else {
-            return Err(crate::memguard::refusal());
+    // Compiled outside any lock: compiles take up to seconds. One thread at a
+    // time per name ([`single_flight`]): the name is the hash of the whole
+    // description, so another thread asking for it now wants this pipeline.
+    let make_and_store = || -> windows::core::Result<SharedPso> {
+        let pso = {
+            let Some(_permit) = crate::compilemem::begin(name) else {
+                return Err(crate::memguard::refusal());
+            };
+            let _call = call("make", name);
+            create()?
         };
-        let _call = call("make", name);
-        create()?
+        MADE.fetch_add(1, Ordering::Relaxed);
+        MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!(
+                "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
+                began.elapsed().as_secs_f64() * 1e3
+            )
+        });
+        note_live(&wide, &pso);
+        let _all = one_call();
+        match library.saving.try_read() {
+            Ok(_stores) => store(library, &wide, &pso),
+            // A save is writing the library out: stored after it ([`store_later`]).
+            Err(std::sync::TryLockError::WouldBlock) if store_later() => {
+                LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide.clone(), Later(pso.clone())));
+            }
+            Err(_) => {
+                let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+                store(library, &wide, &pso);
+            }
+        }
+        Ok(SharedPso(pso))
     };
-    MADE.fetch_add(1, Ordering::Relaxed);
-    MAKE_US.fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
-    crate::host::trail(|| {
-        let label = LABEL.with(|l| l.borrow().clone());
-        format!(
-            "pipeline library: made {label} in {:.1} ms (the library did not load it: {refused})",
-            began.elapsed().as_secs_f64() * 1e3
-        )
-    });
-    note_live(&wide, &pso);
-    let _all = one_call();
-    match library.saving.try_read() {
-        Ok(_stores) => store(library, &wide, &pso),
-        // A save is writing the library out: stored after it ([`store_later`]).
-        Err(std::sync::TryLockError::WouldBlock) if store_later() => {
-            LATER.lock().unwrap_or_else(|e| e.into_inner()).push((wide, Later(pso.clone())));
-        }
-        Err(_) => {
-            let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-            store(library, &wide, &pso);
-        }
+    if !single_flight() {
+        return make_and_store().map(|p| p.0);
     }
-    Ok(pso)
+    let (made, took) = MAKING.get_or_init(vireon_nexus::flight::SingleFlight::new).run(name, make_and_store);
+    if took == vireon_nexus::flight::Took::Shared {
+        SHARED.fetch_add(1, Ordering::Relaxed);
+        crate::host::trail(|| {
+            let label = LABEL.with(|l| l.borrow().clone());
+            format!(
+                "pipeline library: {label} made by another thread meanwhile; waited {:.1} ms instead of making it again",
+                began.elapsed().as_secs_f64() * 1e3
+            )
+        });
+    }
+    made.map(|p| p.0)
+}
+
+/// A pipeline handed from the thread that made it to those that waited for it.
+#[derive(Clone)]
+struct SharedPso(ID3D12PipelineState);
+// SAFETY: D3D12 objects are free-threaded (as `Later`).
+unsafe impl Send for SharedPso {}
+// SAFETY: as above; the object is only cloned (AddRef) across threads.
+unsafe impl Sync for SharedPso {}
+
+/// Pipelines being made now, by name ([`single_flight`]).
+static MAKING: OnceLock<vireon_nexus::flight::SingleFlight<SharedPso>> = OnceLock::new();
+
+/// Pipelines a thread took from another that was making them (VIREON).
+pub(crate) static SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a thread that asks for a pipeline another thread is making waits
+/// for that one instead of making it again (VIREON; on by default,
+/// `VICTORY_PIPELINE_SINGLE_FLIGHT=0`: each makes its own, as before). The
+/// 2026-12-01 RTX 3080 log has one pipeline made by four list threads in the
+/// same millisecond and many made twice at world entry: compiler time and
+/// memory spent twice while the submitting thread wants the same cores.
+fn single_flight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_SINGLE_FLIGHT").is_none_or(|v| v != "0"))
 }
 
 /// Whether a load from the library is running on any thread.
@@ -1232,6 +1276,7 @@ pub(crate) fn save(now: bool) {
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
+            shared_not_made_again = SHARED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             load_ms_each = LOAD_US.load(Ordering::Relaxed) / LOADED.load(Ordering::Relaxed).max(1) / 1000,
             make_ms_each = MAKE_US.load(Ordering::Relaxed) / MADE.load(Ordering::Relaxed).max(1) / 1000,

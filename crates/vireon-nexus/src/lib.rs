@@ -23,6 +23,7 @@
 //! randomized traces of CPU writes, flights with partial and whole overwrites, and reads,
 //! sees exactly the bytes a single shared memory would hold.
 
+pub mod flight;
 pub mod ledger;
 pub mod ranges;
 pub mod subpiece;
