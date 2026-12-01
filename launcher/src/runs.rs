@@ -119,20 +119,6 @@ pub fn crash_of(log: &str) -> Option<String> {
     })
 }
 
-/// Whether a play log's first line (`# console=series-s build=...`) says the Series S profile ran.
-pub fn series_s_of(log: &str) -> bool {
-    log.lines().next().is_some_and(|l| l.starts_with('#') && l.split_whitespace().any(|w| w == "console=series-s"))
-}
-
-/// [`series_s_of`] for a log file: only its first line is read.
-pub fn series_s_log(path: &str) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 256];
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let n = f.read(&mut head).unwrap_or(0);
-    series_s_of(&String::from_utf8_lossy(&head[..n]))
-}
-
 /// Seconds since 1970 of a leading `YYYY-MM-DDTHH:MM:SS(.fff)Z` stamp.
 fn stamp_seconds(line: &str) -> Option<f64> {
     let b = line.as_bytes();
@@ -628,13 +614,6 @@ t INFO victory_gpu::host: 26.9 fps, 37.2 ms/frame (27.1 preparing: copies 12.9 m
     fn changes_know_which_way_is_better() {
         assert_eq!(change(30.0, 33.0, true).map(|(_, good)| good), Some(true));
         assert_eq!(change(40.0, 50.0, false).map(|(_, good)| good), Some(false));
-    }
-    #[test]
-    fn the_console_is_read_from_the_log_header() {
-        assert!(series_s_of("# console=series-s build=release switches: VICTORY_X=1\nrest"));
-        assert!(!series_s_of("# console=series-x build=release switches: VICTORY_X=1"));
-        assert!(!series_s_of("2026-12-01T00:00:00Z INFO console=series-s"));
-        assert!(!series_s_log("no such file"));
     }
 
 }

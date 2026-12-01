@@ -1179,7 +1179,9 @@ void main() {
     /// sub-page hashes of `vireon_nexus::subpiece::sub_hashes` for every piece
     /// (a skewed copy, a short first and last piece), flags exactly the
     /// sub-pages written, and [`crate::host::CARD_COMPARE_BATCH_SUB`] makes the
-    /// same hashes and `differs` dwords.
+    /// same hashes and `differs` dwords. Twice: with the copy's start at a
+    /// multiple of 16 bytes, and not (pieces of 64 KiB and 16 bytes as hashed,
+    /// whose tail the first version left out of every sub-page).
     #[test]
     fn warp_sub_compare_matches_the_cpu_reference() {
         let Some(mut warp) = WarpHarness::new() else {
@@ -1189,9 +1191,13 @@ void main() {
         };
         let single = compile_cs(&warp.device, crate::host::CARD_COMPARE_SUB).expect("CARD_COMPARE_SUB must compile");
         let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH_SUB).expect("CARD_COMPARE_BATCH_SUB must compile");
+        check_sub_compare(&mut warp, &single, &batch, 4096);
+        check_sub_compare(&mut warp, &single, &batch, 8);
+    }
+
+    fn check_sub_compare(warp: &mut WarpHarness, single: &Clamp, batch: &Clamp, skew: u32) {
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 4;
-        const SKEW: u32 = 4096;
         let size = PIECE * (PIECES as usize - 1);
         let hash_bytes = 256 * u64::from(PIECES);
         let (_now, now_ptr, now_gpu) = warp.shared_buffer(size as u64);
@@ -1204,8 +1210,8 @@ void main() {
         // SAFETY: the mapping holds `size` bytes.
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
         let bounds = |piece: usize| {
-            let lo = (piece * PIECE).saturating_sub(SKEW as usize) & !15;
-            let hi = (((piece + 1) * PIECE - SKEW as usize).min(size) + 15) & !15;
+            let lo = (piece * PIECE).saturating_sub(skew as usize) & !15;
+            let hi = (((piece + 1) * PIECE - skew as usize).min(size) + 15) & !15;
             (lo, hi)
         };
         let run = |warp: &mut WarpHarness, mode: u32| {
@@ -1222,7 +1228,7 @@ void main() {
                 warp.list.SetComputeRootUnorderedAccessView(3, ds_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(4, ds_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(5, ds_gpu);
-                let constants = [0u32, SKEW, size as u32, PIECES, 0, mode, 0, 0, 0];
+                let constants = [0u32, skew, size as u32, PIECES, 0, mode, 0, 0, 0];
                 warp.list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
                 warp.list.Dispatch(PIECES, 1, 1);
                 for piece in 0..PIECES {
@@ -1234,7 +1240,7 @@ void main() {
                 warp.list.SetComputeRootShaderResourceView(2, jobs_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, hb_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(4, db_gpu);
-                let constants = [SKEW, size as u32, 0, mode];
+                let constants = [skew, size as u32, 0, mode];
                 warp.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
                 warp.list.Dispatch(PIECES, 1, 1);
             }
@@ -1245,40 +1251,54 @@ void main() {
                 (read(hs_ptr, hash_bytes as usize / 4), read(hb_ptr, hash_bytes as usize / 4), read(ds_ptr, PIECES as usize), read(db_ptr, PIECES as usize))
             }
         };
-        let reference = |content: &[u8]| -> Vec<u32> {
+        let per_piece = |content: &[u8]| -> Vec<[vireon_nexus::subpiece::Hash; 16]> {
             (0..PIECES as usize)
-                .flat_map(|piece| {
+                .map(|piece| {
                     let (lo, hi) = bounds(piece);
-                    vireon_nexus::subpiece::sub_hashes(&content[lo..hi]).into_iter().flatten()
+                    vireon_nexus::subpiece::sub_hashes(&content[lo..hi])
                 })
                 .collect()
         };
+        let reference = |content: &[u8]| -> Vec<u32> { per_piece(content).into_iter().flatten().flatten().collect() };
         // Mode 0 stores: every hash as the CPU makes it, both shaders alike.
-        let (hs, hb, _, _) = run(&mut warp, 0);
-        assert_eq!(hs, reference(&content), "the sub-page hashes differ from the CPU reference");
-        assert_eq!(hs, hb, "the batched pass hashes differently");
+        let (hs, hb, _, _) = run(warp, 0);
+        assert_eq!(hs, reference(&content), "skew {skew}: the sub-page hashes differ from the CPU reference");
+        assert_eq!(hs, hb, "skew {skew}: the batched pass hashes differently");
         // Nothing written: mode 1 flags nothing (bit 0 and the mask clear; bits
         // 1-15 hold the fold of the hashes, as the 31-bit fold of `CARD_COMPARE`).
         let flags = |ds: &[u32]| ds.iter().map(|d| d & 0xFFFF_0001).collect::<Vec<u32>>();
-        let (_, _, ds, db) = run(&mut warp, 1);
-        assert_eq!(flags(&ds), vec![0; PIECES as usize], "differs: {ds:#x?}");
+        let (_, _, ds, db) = run(warp, 1);
+        assert_eq!(flags(&ds), vec![0; PIECES as usize], "skew {skew}: differs: {ds:#x?}");
         assert_eq!(ds, db);
-        // Bytes written in piece 1's sub-page 3 and piece 2's sub-pages 0 and 15.
-        let (b1, _) = bounds(1);
+        // Bytes written in piece 1's sub-page 3, piece 2's sub-pages 0 and 15,
+        // and the last bytes of piece 1 as hashed (its tail, with an odd skew).
+        let before = per_piece(&content);
+        let (b1, h1) = bounds(1);
         let (b2, h2) = bounds(2);
-        for at in [b1 + 3 * 4096 + 100, b2 + 8, h2 - 1] {
+        for at in [b1 + 3 * 4096 + 100, b2 + 8, h2 - 1, h1 - 4] {
             content[at] ^= 0x81;
             // SAFETY: inside the mapping.
             unsafe { now_ptr.add(at).write_volatile(content[at]) };
         }
-        let (_, _, ds, db) = run(&mut warp, 2);
+        let expected: Vec<u32> = before
+            .iter()
+            .zip(per_piece(&content))
+            .map(|(b, a)| u32::from(vireon_nexus::subpiece::changed(b, &a)))
+            .collect();
+        let (_, _, ds, db) = run(warp, 2);
         let masks: Vec<u32> = ds.iter().map(|d| d >> 16).collect();
-        assert_eq!(masks, vec![0, 1 << 3, 1 | 1 << 15, 0], "differs: {ds:#x?}");
+        assert_eq!(masks, expected, "skew {skew}: differs: {ds:#x?}");
+        if skew.is_multiple_of(16) {
+            assert_eq!(masks, vec![0, 1 << 3 | 1 << 15, 1 | 1 << 15, 0], "skew {skew}");
+        } else {
+            // The tail: piece 1's last hashed bytes flag its last sub-page.
+            assert!(h1 - b1 > PIECE && masks[1] & 1 << 15 != 0, "skew {skew}: the tail went unflagged: {masks:#x?}");
+        }
         assert!(ds.iter().zip(&masks).all(|(d, m)| (d & 1 == 1) == (*m != 0)));
-        assert_eq!(ds, db, "the batched pass flags differently");
+        assert_eq!(ds, db, "skew {skew}: the batched pass flags differently");
         // Mode 2 stored the new hashes: the CPU reference of the new bytes.
-        let (hs, hb, ds, _) = run(&mut warp, 1);
-        assert_eq!(flags(&ds), vec![0; PIECES as usize], "differs: {ds:#x?}");
+        let (hs, hb, ds, _) = run(warp, 1);
+        assert_eq!(flags(&ds), vec![0; PIECES as usize], "skew {skew}: differs: {ds:#x?}");
         assert_eq!(hs, reference(&content));
         assert_eq!(hs, hb);
     }

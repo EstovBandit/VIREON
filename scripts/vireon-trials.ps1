@@ -35,7 +35,9 @@ param(
     [switch]$SeriesS,
     [string]$Out = (Join-Path $env:LOCALAPPDATA "vireon\trials"),
     # Variants by name: the switches each sets on top of the control (default: control,
-    # and control with exact refresh runs).
+    # and control with exact refresh runs). NEXUS-A (VICTORY_SUB_PIECES=1) is in neither: its
+    # first version hung the card; test its fix as a variant of its own, e.g.
+    # -Variants ([ordered]@{ "control" = @(); "nexus-a" = @("VICTORY_SUB_PIECES=1") })
     $Variants = $null,
     [switch]$WarmUp,
     # Write the F1 menu's saved choices (resolution, DLSS, frame generation off, uncapped) so
@@ -45,8 +47,8 @@ param(
 $ErrorActionPreference = "Stop"
 if ($null -eq $Variants) {
     $Variants = [ordered]@{
-        "control" = @("VICTORY_SUB_PIECES=1");
-        "exact"   = @("VICTORY_SUB_PIECES=1", "VICTORY_EXACT_RUNS=1");
+        "control" = @();
+        "exact"   = @("VICTORY_EXACT_RUNS=1");
     }
 }
 $names = @($Variants.Keys)

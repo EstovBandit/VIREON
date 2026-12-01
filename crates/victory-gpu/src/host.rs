@@ -3150,11 +3150,13 @@ pub(crate) fn dred_on() -> bool {
 /// Breadcrumbs and the faulting address, but no markers and no texts
 /// (`VICTORY_D3D12_DRED=light`): which list a removed device stopped in, at
 /// which of its commands, and the pipelines the list binds; formatting a text
-/// for every command is what makes the whole of it slow.
+/// for every command is what makes the whole of it slow. VIREON: in every
+/// build, not only diagnostics ones, so a hang in play names its command
+/// (the lists then go by their own names, not by number).
 pub(crate) fn dred_light() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "light")
     })
 }
 
@@ -3165,11 +3167,12 @@ pub(crate) fn dred_any() -> bool {
 
 /// Whether only the faulting address of a removed device is kept
 /// (`VICTORY_D3D12_DRED=faults`): no breadcrumbs, no markers and no texts, so
-/// it costs next to nothing and can stay on while the title is played.
+/// it costs next to nothing and can stay on while the title is played. In
+/// every build (VIREON), as [`dred_light`].
 pub(crate) fn dred_faults() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
+        std::env::var_os("VICTORY_D3D12_DRED").is_some_and(|v| v == "faults")
     })
 }
 
@@ -4414,9 +4417,10 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 /// [`CARD_COMPARE`] with a hash per 4 KiB sub-page (`VICTORY_SUB_PIECES=1`,
 /// [`crate::shadow::sub_pieces`]; VIREON NEXUS-A). The same bindings, modes
 /// and loads: thread `t` loads `lo + t*16 + k*1024`, and steps `k = 4s..4s+4`
-/// are sub-page `s`, so each thread starts a hash per sub-page, and 16
+/// are sub-page `s` (sub-page 15 also step 64, the tail of a piece of 64 KiB
+/// and 16 bytes), so each thread starts a hash per sub-page, and 16
 /// threads, not one, fold the 16 columns of 64. Hashes are 256 bytes a piece
-/// (16 per sub-page). The `differs` dword: bit 0 differs, bits 1-15 a fold of
+/// (16 per sub-page). No load reaches `hi` ([`no_load_in_a_select`]). The `differs` dword: bit 0 differs, bits 1-15 a fold of
 /// the hashes, bits 16-31 the sub-pages that differ. Checked against
 /// `vireon_nexus::subpiece::sub_hashes` on WARP
 /// (`warp_sub_compare_matches_the_cpu_reference`).
@@ -4450,18 +4454,30 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+    // Loads only below `hi`, in real branches, at addresses clamped below
+    // it as well: `now` is a root view, which the card does not bound, and
+    // the first version loaded through `?:`, which the system's compiler
+    // evaluates on both sides, so the last piece of a copy read up to 64 KiB
+    // past its buffer. Where nothing was mapped there the card faulted
+    // (0x887A0006 at world entry, every run with VICTORY_SUB_PIECES=1).
+    uint last = hi >= 16u ? hi - 16u : 0u;
     [loop]
     for (uint s = 0u; s < 16u; ++s) {
         uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (thread + s * 64u);
         uint at = lo + thread * 16u + s * 4096u;
-        uint4 v0 = at + 0u < hi ? now.Load4(at + 0u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v1 = at + 1024u < hi ? now.Load4(at + 1024u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v2 = at + 2048u < hi ? now.Load4(at + 2048u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v3 = at + 3072u < hi ? now.Load4(at + 3072u) : uint4(0u, 0u, 0u, 0u);
-        if (at + 0u < hi) { h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 1024u < hi) { h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 2048u < hi) { h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 3072u < hi) { h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        // The last sub-page takes the piece's tail past 64 KiB as well: a
+        // copy that does not start at a multiple of 16 bytes has pieces of
+        // 64 KiB and 16 bytes as hashed, whose last 16 no sub-page held.
+        uint steps = s == 15u ? 5u : 4u;
+        [loop]
+        for (uint k = 0u; k < steps; ++k) {
+            uint a = at + k * 1024u;
+            [branch]
+            if (a < hi) {
+                h = (h ^ now.Load4(min(a, last))) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+                h = h.yzwx ^ (h >> 15);
+            }
+        }
         cols[s][thread] = h;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -4541,18 +4557,30 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint hi = min((piece + 1u) * 65536u - skew, size);
     lo = lo & ~15u;
     hi = (hi + 15u) & ~15u;
+    // Loads only below `hi`, in real branches, at addresses clamped below
+    // it as well: `now` is a root view, which the card does not bound, and
+    // the first version loaded through `?:`, which the system's compiler
+    // evaluates on both sides, so the last piece of a copy read up to 64 KiB
+    // past its buffer. Where nothing was mapped there the card faulted
+    // (0x887A0006 at world entry, every run with VICTORY_SUB_PIECES=1).
+    uint last = hi >= 16u ? hi - 16u : 0u;
     [loop]
     for (uint s = 0u; s < 16u; ++s) {
         uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (thread + s * 64u);
         uint at = lo + thread * 16u + s * 4096u;
-        uint4 v0 = at + 0u < hi ? now.Load4(at + 0u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v1 = at + 1024u < hi ? now.Load4(at + 1024u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v2 = at + 2048u < hi ? now.Load4(at + 2048u) : uint4(0u, 0u, 0u, 0u);
-        uint4 v3 = at + 3072u < hi ? now.Load4(at + 3072u) : uint4(0u, 0u, 0u, 0u);
-        if (at + 0u < hi) { h = (h ^ v0) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 1024u < hi) { h = (h ^ v1) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 2048u < hi) { h = (h ^ v2) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
-        if (at + 3072u < hi) { h = (h ^ v3) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du); h = h.yzwx ^ (h >> 15); }
+        // The last sub-page takes the piece's tail past 64 KiB as well: a
+        // copy that does not start at a multiple of 16 bytes has pieces of
+        // 64 KiB and 16 bytes as hashed, whose last 16 no sub-page held.
+        uint steps = s == 15u ? 5u : 4u;
+        [loop]
+        for (uint k = 0u; k < steps; ++k) {
+            uint a = at + k * 1024u;
+            [branch]
+            if (a < hi) {
+                h = (h ^ now.Load4(min(a, last))) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+                h = h.yzwx ^ (h >> 15);
+            }
+        }
         cols[s][thread] = h;
     }
     GroupMemoryBarrierWithGroupSync();
@@ -4581,6 +4609,26 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     differs.Store(out_at, (mask << 16u) | ((folded & 0x7FFFu) << 1u) | (mask != 0u ? 1u : 0u));
 }
 "#;
+
+/// The compare shaders load `now` only in branches, never on a side of
+/// `?:`, which the system's compiler evaluates both ways: through a root view
+/// a load past the buffer faults the card (the NEXUS-A hangs of 2026-12-01).
+#[cfg(test)]
+#[test]
+fn no_load_in_a_select() {
+    for (name, source) in [
+        ("CARD_COMPARE", CARD_COMPARE),
+        ("CARD_COMPARE_BATCH", CARD_COMPARE_BATCH),
+        ("CARD_COMPARE_SUB", CARD_COMPARE_SUB),
+        ("CARD_COMPARE_BATCH_SUB", CARD_COMPARE_BATCH_SUB),
+    ] {
+        for line in source.lines() {
+            if let Some((_, after)) = line.split_once('?') {
+                assert!(!after.contains(".Load"), "{name}: a load in a select: {}", line.trim());
+            }
+        }
+    }
+}
 
 /// Bytes of written pieces not fetched since the start, because only their
 /// written sub-pages were (`VICTORY_SUB_PIECES=1`).
@@ -6932,20 +6980,75 @@ fn fence_short(context: &str, completed: u64, target: u64) -> String {
 ///
 /// `event` is the calling thread's own, never closed while it waits.
 unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) {
+    // SAFETY: the caller's.
+    if let Err(text) = unsafe { wait_host_fence_or(fence, target, event, context) } {
+        fail(format_args!("{text}"));
+    }
+}
+
+/// [`wait_host_fence`] that gives what went wrong back instead of failing.
+///
+/// # Safety
+///
+/// As [`wait_host_fence`].
+unsafe fn wait_host_fence_or(fence: &ID3D12Fence, target: u64, event: HANDLE, context: &str) -> Result<(), String> {
     // SAFETY: the caller's fence and event, alive for the whole wait.
     if let Err(e) = unsafe { fence.SetEventOnCompletion(target, event) } {
-        fail(format_args!(
-            "{context}: SetEventOnCompletion({target}) failed: {e}"
-        ));
+        return Err(format!("{context}: SetEventOnCompletion({target}) failed: {e}"));
     }
     let status = unsafe { WaitForSingleObject(event, INFINITE) };
     if status != WAIT_OBJECT_0 {
-        fail(format_args!("{context}: fence wait failed: {status:?}"));
+        return Err(format!("{context}: fence wait failed: {status:?}"));
     }
     let completed = unsafe { fence.GetCompletedValue() };
     if !fence_reached(completed, target) {
-        fail(format_args!("{}", fence_short(context, completed, target)));
+        return Err(fence_short(context, completed, target));
     }
+    Ok(())
+}
+
+/// The relay found the device lost while waiting for flights (VIREON): the
+/// report names the lists of the flights in the air, the pipelines they bind
+/// and, with `VICTORY_D3D12_DRED=light` or `faults`, where the card stopped
+/// and what it faulted on. Every hang of 2026-12-01 was found here, and the
+/// bare fence value said nothing of what ran. The line is only tried: a
+/// thread that holds it while the card is gone must not keep the process
+/// from ending.
+fn relay_lost(host: &Host, what: &str) -> ! {
+    let more = match LINE.try_lock() {
+        Ok(line) => flights_note(host, &line),
+        Err(std::sync::TryLockError::Poisoned(p)) => flights_note(host, &p.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => "; the flights in the air were not looked at (their line was held)".to_owned(),
+    };
+    fail(format_args!("{what}{more}"))
+}
+
+/// [`relay_lost`]'s part about the flights still in `line`.
+fn flights_note(host: &Host, line: &Line) -> String {
+    let flights: Vec<&Flight> = line
+        .line
+        .iter()
+        .filter_map(|l| match l {
+            Late::Run(f) => Some(f),
+            _ => None,
+        })
+        .collect();
+    if flights.is_empty() {
+        return String::new();
+    }
+    let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
+    let pipelines: std::collections::BTreeSet<String> =
+        runs.iter().flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone()).collect();
+    let pipelines: String = format!("{pipelines:?}").chars().take(4000).collect();
+    format!(
+        "; {} flights of {} lists in the air (fences {}..{}), binding {pipelines}{}{}",
+        flights.len(),
+        runs.len(),
+        flights.first().map_or(0, |f| f.fence),
+        flights.last().map_or(0, |f| f.fence),
+        host.removal_data(&runs),
+        last_notes(&runs)
+    )
 }
 
 /// The thread that settles the flights once the card has run them all
@@ -7364,13 +7467,15 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err(u64::MAX) => fail(format_args!("relay: device lost before publishing queued GPU work")),
+            Err(u64::MAX) => relay_lost(host, "relay: device lost before publishing queued GPU work"),
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
                 // SAFETY: the host's fence and this thread's event.
-                unsafe { wait_host_fence(&host.fence, target, event, "relay") };
+                if let Err(what) = unsafe { wait_host_fence_or(&host.fence, target, event, "relay") } {
+                    relay_lost(host, &what);
+                }
                 let fence_us = waiting.elapsed().as_micros() as u64;
                 RELAY_STATS[2].fetch_add(fence_us, Ordering::Relaxed);
                 if fence_us >= 5_000 && relay_timing() {
@@ -13596,7 +13701,7 @@ impl Split {
 /// and its time after each sending.
 /// The refresh bucket taken apart ([`REFRESH_SPLIT`]), per frame.
 fn refresh_split_line(frames: f64) {
-    let v: [u64; 8] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
+    let v: [u64; 9] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
     let u = crate::shadow::take_update_split();
     if v.iter().all(|&n| n == 0) {
         return;
@@ -13618,7 +13723,8 @@ fn refresh_split_line(frames: f64) {
     tracing::info!(
         "refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS={}): clean checks {:.2} ms for {:.0} ranges, {:.0} of them clean; \
          updates {:.2} ms (threads' sum) for {:.0} ranges; texture refreshes beside them {:.2} ms (threads' sum) for {:.0}; \
-         the submitting thread waited {:.2} ms for the parallel passes",
+         the submitting thread waited {:.2} ms for the parallel passes, {:.2} of it the longest single update of each \
+         (VICTORY_LONGEST_FIRST={})",
         if exact_runs().is_some() { "1" } else { "0" },
         ms(v[0]),
         per(v[1]),
@@ -13627,7 +13733,9 @@ fn refresh_split_line(frames: f64) {
         per(v[4]),
         ms(v[5]),
         per(v[6]),
-        ms(v[7])
+        ms(v[7]),
+        ms(v[8]),
+        if longest_first() { "1" } else { "0" }
     );
 }
 
@@ -13923,7 +14031,21 @@ fn exact_runs() -> Option<usize> {
 /// many; nanoseconds of texture refreshes run beside them (summed over
 /// threads) and how many; and the wall time of the parallel passes, which is
 /// what the submitting thread waits for while the threads run.
-static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+/// Last: the longest single update of each parallel pass, summed over the
+/// passes (VIREON): the part of the wait one thread spent alone on one
+/// refresh, which ordering cannot shorten and only splitting it would.
+static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// Whether a parallel pass of refreshes takes the longest ones first
+/// (VIREON; on by default, `VICTORY_LONGEST_FIRST=0`: in the order of the
+/// lists, as before). In the 2026-12-01 RTX 3080 logs the submitting thread
+/// waited 10-34 ms a frame for passes whose updates summed 44-72 ms over 16
+/// threads: 3-5 ms of work a thread, so most of the wait was threads idle
+/// behind one late, long refresh.
+fn longest_first() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LONGEST_FIRST").is_none_or(|v| v != "0"))
+}
 
 fn note_clean_checks(started: std::time::Instant, checks: usize, clean: usize) {
     REFRESH_SPLIT[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -15094,9 +15216,18 @@ impl Batch {
                 if check_noop && !snapped {
                     crate::watch::ahead_snapshot_into(&mut self.ahead_snap);
                 }
+                // Longest first ([`longest_first`]): the threads take the
+                // refreshes in order, one at a time, so one long refresh
+                // taken last kept the submitting thread waiting while the
+                // others had nothing left. Each refresh writes its own copy
+                // (or its own run of one), so their order is free.
+                if !check_noop && longest_first() {
+                    self.refreshes.sort_unstable_by_key(|r| std::cmp::Reverse(r.2 - r.1));
+                }
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
                 let wall = std::time::Instant::now();
+                let longest = std::sync::atomic::AtomicU64::new(0);
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
@@ -15109,13 +15240,16 @@ impl Batch {
                                 continue;
                             }
                         }
+                        let one = std::time::Instant::now();
                         Self::update(shadow, *from, *to);
+                        longest.fetch_max(one.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 REFRESH_SPLIT[7].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                REFRESH_SPLIT[8].fetch_add(longest.into_inner(), Ordering::Relaxed);
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self

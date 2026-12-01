@@ -37,16 +37,20 @@ fn load4(bytes: &[u8], at: usize) -> Hash {
 }
 
 /// The 16 sub-page hashes of one piece as [`SUB_COMPARE_CORE`] makes them. `bytes` is the
-/// piece from its first byte, at most 64 KiB, a multiple of 16 bytes (the shader widens its
-/// range to 16 bytes); loads past its end are not made, as the shader's `hi` stops them.
+/// piece from its first byte as hashed: a multiple of 16 bytes, at most 64 KiB and 16 bytes
+/// (the shader widens the piece to 16 bytes at both ends, so a copy that does not start at a
+/// multiple of 16 has pieces of 64 KiB and 16 bytes); loads past its end are not made, as the
+/// shader's `hi` stops them. The last sub-page holds the tail past 64 KiB too.
 pub fn sub_hashes(bytes: &[u8]) -> [Hash; SUBS as usize] {
-    assert!(bytes.len() as u64 <= PIECE && bytes.len().is_multiple_of(16));
+    assert!(bytes.len() as u64 <= PIECE + 16 && bytes.len().is_multiple_of(16));
     let mut parts = [[[0u32; 4]; 64]; SUBS as usize];
     for t in 0..64usize {
         for s in 0..SUBS as usize {
             // Started again for every sub-page, so that one sub-page's bytes reach no other's hash.
             let mut h: Hash = std::array::from_fn(|i| SEED[i].wrapping_add(t as u32 + 64 * s as u32));
-            for k in 4 * s..4 * s + 4 {
+            // The last sub-page one step more: the tail (only thread 0's load lies there).
+            let steps = if s == SUBS as usize - 1 { 5 } else { 4 };
+            for k in 4 * s..4 * s + steps {
                 let at = t * 16 + k * 1024;
                 if at < bytes.len() {
                     h = step(h, load4(bytes, at));
@@ -71,15 +75,19 @@ pub fn changed(before: &[Hash; SUBS as usize], now: &[Hash; SUBS as usize]) -> u
 pub const SUB_COMPARE_CORE: &str = r#"
 groupshared uint4 cols[16][64];
 // (replaces the two hashing loops and the fold of CARD_COMPARE)
-    [unroll]
+    // Loads in real branches, clamped below `hi`: `now` is a root view, unbounded on the card.
+    uint last = hi >= 16u ? hi - 16u : 0u;
+    [loop]
     for (uint s = 0u; s < 16u; ++s) {
         // Started again for every sub-page: one sub-page's bytes reach no other's hash.
         uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + (thread + s * 64u);
-        [unroll]
-        for (uint k = 0u; k < 4u; ++k) {
+        uint steps = s == 15u ? 5u : 4u;
+        [loop]
+        for (uint k = 0u; k < steps; ++k) {
             uint a = lo + thread * 16u + (s * 4u + k) * 1024u;
+            [branch]
             if (a < hi) {
-                h = (h ^ now.Load4(a)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+                h = (h ^ now.Load4(min(a, last))) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
                 h = h.yzwx ^ (h >> 15);
             }
         }
@@ -211,6 +219,28 @@ mod tests {
             assert!(seen[lo..lo + SUB as usize / 16].iter().all(|&b| b));
             assert_eq!(seen.iter().filter(|&&b| b).count(), SUB as usize / 16);
         }
+    }
+
+    /// A copy that does not start at a multiple of 16 bytes has pieces of 64 KiB and 16 bytes
+    /// as hashed. A change in those last 16 bytes is the last sub-page's; the first version
+    /// hashed no sub-page there, so a card write in them never came back. Every byte of the
+    /// piece reaches exactly one sub-page's hash, and the fetch of that sub-page takes it.
+    #[test]
+    fn the_tail_past_64_kib_is_the_last_sub_pages() {
+        let mut a = piece(3);
+        a.extend((0..16u8).map(|i| i.wrapping_mul(37)));
+        assert_eq!(a.len() as u64, PIECE + 16);
+        let before = sub_hashes(&a);
+        for at in [PIECE as usize, PIECE as usize + 15] {
+            let mut b = a.clone();
+            b[at] ^= 0x20;
+            assert_eq!(changed(&before, &sub_hashes(&b)), 1 << 15, "byte {at}");
+        }
+        // Up to 64 KiB, as before.
+        assert_eq!(sub_hashes(&a[..PIECE as usize]), sub_hashes(&piece(3)));
+        // The fetch of sub-page 15 reaches the end of the piece.
+        let hi = PIECE as usize + 16;
+        assert_eq!(sub_runs(0, 0, hi, 1 << 15), vec![(15 * SUB as usize, hi)]);
     }
 
     #[test]

@@ -132,11 +132,22 @@ pub const EXPERIMENTS: &[Experiment] = &[
         id: "sub_pieces",
         title: "NEXUS-A: copy back only what changed",
         switches: &[("VICTORY_SUB_PIECES", "1")],
-        risk: Risk::Medium,
+        risk: Risk::High,
         what: "The GPU's change check works in 4 KiB sub-pages instead of 64 KiB pieces, and only the changed \
                sub-pages cross the bus back to the CPU. The fork measured 98 MB fetched a frame to put 16 MB; \
-               this goes after the difference. New in VIREON: checked on WARP, not yet in the game.",
+               this goes after the difference. Its first version hung the card at world entry in every run \
+               (its shader read past the end of a copy's buffer); fixed since, but not yet confirmed in the \
+               game, so it is off until a run with it holds.",
         source: "VIREON NEXUS-A; audit 3.6 U6 (host.rs CARD_COMPARE_SUB)",
+    },
+    Experiment {
+        id: "chroma_scrub",
+        title: "Clean green specks off foliage",
+        switches: &[("VICTORY_AMBIENT_CHROMA_SCRUB", "1")],
+        risk: Risk::Low,
+        what: "Removes the acid-green and electric-cyan specks that unbuilt or stale light probes leave on \
+               leaves and bushes, keeping daylight, sky, water and plant colours.",
+        source: "upstream VICTORY_AMBIENT_CHROMA_SCRUB (README)",
     },
     Experiment {
         id: "pipeline_wait",
@@ -300,15 +311,14 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; resource.rs dynamic_texture_cap",
     },
     Experiment {
-        id: "series_s_passes_off",
-        title: "Series S: leave out its three extra passes",
-        switches: &[("VICTORY_LEAVE_OUT", SERIES_S_LEAVE_OUT)],
+        id: "crash_trace",
+        title: "Crash trace (which GPU command hung)",
+        switches: &[("VICTORY_D3D12_DRED", "light")],
         risk: Risk::Diagnostic,
-        what: "Series S only. Its world binds three compute passes Series X never does (422b8982321f5205, \
-               142dd782c6bed4ac, 1e39de85388c6540), and every Series S run on the RTX 3080 hung the card \
-               within 18 s of the world. Leaves them out (with the two passes left out by default) to test \
-               whether they are the hang. Parts of the picture may be wrong or missing.",
-        source: "VIREON; 2026-12-01 logs, docs/vireon/LOG-2026-12-01-1709.md",
+        what: "D3D12's device-removed data: if the card hangs or faults, the log names the command it stopped \
+               at, the shaders the lists bound, and the address it faulted on. Costs a little CPU per command; \
+               turn it on for a run after a crash.",
+        source: "host.rs dred_light (now in the normal build, not only diagnostics)",
     },
     Experiment {
         id: "indirect_audit",
@@ -408,15 +418,9 @@ impl Goal {
 /// The memory fixes "Memory boost" turns on: the bottleneck-first set (hitches, copy-back,
 /// waits). Not the ones known to flicker (texture levels on demand) or to cost a frame of
 /// latency (two presents in the air).
-/// The compute passes only the Series S profile binds in the world (first bound at world entry in
-/// all four Series S runs of 2026-12-01; translated, never bound, in the Series X run).
-pub const SERIES_S_PASSES: [&str; 3] = ["422b8982321f5205", "142dd782c6bed4ac", "1e39de85388c6540"];
-
-/// `VICTORY_LEAVE_OUT` for [`SERIES_S_PASSES`]: the runtime's own default list (face relocation,
-/// heat haze; `apps/victory/src/play.rs`) and the three. Setting it replaces the default.
-pub const SERIES_S_LEAVE_OUT: &str = "02384a60fda6f2d0,731a39171b568298,422b8982321f5205,142dd782c6bed4ac,1e39de85388c6540";
-
-pub const BOOST: &[&str] = &["sub_pieces", "value_wait_narrow", "pipeline_wait", "cache_refusals"];
+/// What "boost" turns on. Not NEXUS-A (`sub_pieces`) until a run with its fix holds: its first
+/// version hung the card in every run of 2026-12-01.
+pub const BOOST: &[&str] = &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub"];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -634,19 +638,11 @@ impl Settings {
         // Under 8 GB of video memory the Series X picture does not fit beside the copies.
         let small_card = hw.vram_mb > 0 && hw.vram_mb < 7 * 1024;
         match (self.goal, small_card) {
-            (_, true) => {
+            // (Series S was taken off Max FPS for a day: every hung run was Series S, but NEXUS-A
+            // was on in all of them too, and the hang was its shader's read past a buffer.)
+            (Goal::MaxFps, _) | (_, true) => {
                 self.console = Console::SeriesS;
                 self.s_height = if dlss { "540" } else { "720" }.into();
-                self.dlss = if dlss { "performance" } else { "off" }.into();
-            }
-            // Not Series S on a card that fits Series X: on the RTX 3080 every Series S run of
-            // 2026-12-01 (05:20, 16:51, 17:04, 17:09) hung the card within 18 s of the world, with
-            // or without the high-risk switches, and the one Series X run (04:32) did not in 78 s.
-            // Series S binds three compute passes Series X never does (`SERIES_S_PASSES`). The
-            // lightest Series X picture instead: a 1080p scene, DLSS performance.
-            (Goal::MaxFps, false) => {
-                self.console = Console::SeriesX;
-                self.res = Res::Up1080To1440;
                 self.dlss = if dlss { "performance" } else { "off" }.into();
             }
             (Goal::Balanced, false) => {
@@ -817,15 +813,15 @@ mod tests {
         s.apply(&rtx3080);
         assert_eq!((s.console, s.res, s.dlss.as_str(), s.framegen), (Console::SeriesX, Res::Native1440, "balanced", 2));
         assert_eq!(s.preset, Preset::Custom);
-        assert!(s.custom.contains(&"sub_pieces".to_owned()) && !s.custom.contains(&"wc_bar".to_owned()));
+        assert!(!s.custom.contains(&"sub_pieces".to_owned()) && !s.custom.contains(&"wc_bar".to_owned()));
+        assert!(s.custom.contains(&"chroma_scrub".to_owned()));
         assert!(s.is_applied(&rtx3080));
         s.dlss = "dlaa".into();
         assert!(!s.is_applied(&rtx3080));
 
-        // Max FPS on a card that fits Series X stays on Series X (Series S hung the RTX 3080).
         let mut s = Settings { goal: Goal::MaxFps, ..Settings::default() };
         s.apply(&rtx3080);
-        assert_eq!((s.console, s.res, s.dlss.as_str()), (Console::SeriesX, Res::Up1080To1440, "performance"));
+        assert_eq!((s.console, s.s_height.as_str(), s.dlss.as_str()), (Console::SeriesS, "540", "performance"));
         assert_eq!(s.priority, Priority::Normal);
         assert!(s.is_applied(&rtx3080));
 
@@ -844,14 +840,12 @@ mod tests {
     }
 
     #[test]
-    fn the_series_s_leave_out_keeps_the_default_two() {
-        let list: Vec<&str> = SERIES_S_LEAVE_OUT.split(',').collect();
-        assert!(list.starts_with(&["02384a60fda6f2d0", "731a39171b568298"]));
-        assert!(SERIES_S_PASSES.iter().all(|h| list.contains(h)));
-        assert!(list.iter().all(|h| h.len() == 16 && h.chars().all(|c| c.is_ascii_hexdigit())));
-        let e = EXPERIMENTS.iter().find(|e| e.id == "series_s_passes_off").unwrap();
-        assert_eq!(e.risk, Risk::Diagnostic);
-        assert!(!BOOST.contains(&e.id));
+    fn nexus_a_waits_for_a_run_that_holds() {
+        let e = EXPERIMENTS.iter().find(|e| e.id == "sub_pieces").unwrap();
+        assert_eq!(e.risk, Risk::High);
+        assert!(!BOOST.contains(&"sub_pieces"));
+        let t = EXPERIMENTS.iter().find(|e| e.id == "crash_trace").unwrap();
+        assert_eq!((t.risk, t.switches), (Risk::Diagnostic, &[("VICTORY_D3D12_DRED", "light")][..]));
     }
 
     #[test]
@@ -863,12 +857,12 @@ mod tests {
         let on = experiments_in(&crashed);
         assert_eq!(on.len(), 6);
         let next = bisect_next(&on);
-        assert!(!next.contains(&"two_frames") && !next.contains(&"resident_later"));
-        assert_eq!(next.len(), 4);
+        assert!(!next.contains(&"two_frames") && !next.contains(&"resident_later") && !next.contains(&"sub_pieces"));
+        assert_eq!(next.len(), 3);
         // No high-risk left: half of the rest, the least risky kept.
         let second: Vec<&'static Experiment> = EXPERIMENTS.iter().filter(|e| next.contains(&e.id)).collect();
         let third = bisect_next(&second);
-        assert_eq!(third.len(), 2);
+        assert_eq!(third.len(), 1);
         assert!(third.iter().all(|id| EXPERIMENTS.iter().any(|e| e.id == *id && e.risk == Risk::Low)));
     }
 

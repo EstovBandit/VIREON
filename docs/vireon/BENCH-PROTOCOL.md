@@ -13,14 +13,16 @@ until the trials run.
 ## 1. The control
 
 The pre-push run ended in a device hang (`0x887A0006`). The control removes what can hang or
-break the picture, and keeps the 4 KiB copy-back path:
+break the picture. That includes NEXUS-A's 4 KiB copy-back (`VICTORY_SUB_PIECES=1`): its first
+shaders read past the end of a copy's buffer, which hung the card in every run that had it on.
+Test the fixed version as a variant of its own:
 
 | Setting | Control |
 |---|---|
 | Presents in flight | 1 (`VICTORY_SUBMIT_FRAMES=1`) |
 | Texture levels on demand | off (`VICTORY_LEVELS_ON_DEMAND=0`) |
 | Residency without waiting | off (`VICTORY_RESIDENT_LATER=0`) |
-| Copy-back | 4 KiB sub-pages (`VICTORY_SUB_PIECES=1`) |
+| Copy-back | 64 KiB pieces, as upstream (NEXUS-A off: its first version hung the card; see `LOG-2026-12-01-1709.md`) |
 | Frame generation | off |
 | Save, route, profile, resolution, DLSS, cache state | fixed for every trial |
 
@@ -178,11 +180,11 @@ Re-run the summary with another entry window:
 Diagnostic runs, kept apart from timed ones:
 
 ```powershell
-.\scripts\vireon-trials.ps1 -Game "<exe>" -Trials 1 -Variants ([ordered]@{ "exact-check" = @("VICTORY_SUB_PIECES=1", "VICTORY_EXACT_RUNS=1", "VICTORY_UPCOPY_CHECK=1") })
+.\scripts\vireon-trials.ps1 -Game "<exe>" -Trials 1 -Variants ([ordered]@{ "exact-check" = @("VICTORY_EXACT_RUNS=1", "VICTORY_UPCOPY_CHECK=1") })
 ```
 
 ```powershell
-.\scripts\vireon-trials.ps1 -Game "<exe>" -Trials 1 -Variants ([ordered]@{ "audit" = @("VICTORY_SUB_PIECES=1", "VICTORY_INDIRECT_AUDIT=1") })
+.\scripts\vireon-trials.ps1 -Game "<exe>" -Trials 1 -Variants ([ordered]@{ "audit" = @("VICTORY_INDIRECT_AUDIT=1") })
 ```
 
 A crash-diagnostics run needs the diagnostics build (`./build.sh --diag`, in
