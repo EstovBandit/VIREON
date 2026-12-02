@@ -354,14 +354,15 @@ pub const EXPERIMENTS: &[Experiment] = &[
     Experiment {
         id: "gpu_profile",
         title: "GPU profile: which passes take the card's time",
-        switches: &[("VICTORY_CARD_METER_PIPELINES", "1"), ("VICTORY_BARRIER_STATS", "1")],
+        switches: &[("VICTORY_CARD_METER_PIPELINES", "1"), ("VICTORY_BARRIER_STATS", "1"), ("VICTORY_POOL_STATS", "1")],
         risk: Risk::Diagnostic,
         what: "Times the card pipeline by pipeline inside the game's lists, and counts the barriers the layer \
                records, with how many full GPU drains the game's UAV barriers cost and how many are provably \
                unneeded. The 2026-12-02 gameplay log was limited by the card (22 to 42 ms of the game's lists \
-               a frame at 540p, the queue never empty): this names the passes to make faster. Two more \
-               timestamps per pipeline change: for one measuring run.",
-        source: "VIREON; cardmeter.rs begin_named, barstat.rs",
+               a frame at 540p, the queue never empty): this names the passes to make faster. It also counts \
+               how full the texture blocks are: that log had about 2 GB free inside them while buffer copies \
+               were held to 1.7 GB on the card. Two more timestamps per pipeline change: for one measuring run.",
+        source: "VIREON; cardmeter.rs begin_named, barstat.rs, pool.rs VICTORY_POOL_STATS",
     },
     Experiment {
         id: "nested_split",
