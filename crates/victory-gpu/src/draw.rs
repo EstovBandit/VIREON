@@ -2267,10 +2267,13 @@ impl State {
     /// With [`indirect_audit`]: why an execution the joining refused for a
     /// change of binding was refused, by what it binds now against the last
     /// indirect execution of the list; and notes this one as the last.
-    fn audit_indirect(&mut self, compute: bool, verdict: crate::indirect::merge::Verdict) {
+    fn audit_indirect(&mut self, compute: bool, verdict: crate::indirect::merge::Verdict, rest: Option<crate::indirect::merge::Verdict>) {
         use crate::indirect::merge::{Audit, Verdict, audit};
         let now = self.effective(compute);
-        if matches!(verdict, Verdict::Rebound | Verdict::Constants)
+        if matches!(verdict, Verdict::Rebound | Verdict::Constants) && rest.is_some() {
+            // (Every merger condition after the binding's, checked first: VIREON.)
+            audit(Audit::FailsAnyway);
+        } else if matches!(verdict, Verdict::Rebound | Verdict::Constants)
             && let Some((last, counts)) = &self.last_indirect
         {
             let mine = if compute {
@@ -7255,9 +7258,11 @@ impl State {
         };
         let joining = merge::on();
         let verdict;
+        let rest;
         let joined = {
             let mut run = list.indirect_run();
             verdict = merge::verdict(run.as_ref().map(|(r, _)| r), &call);
+            rest = merge::after_binding(run.as_ref().map(|(r, _)| r), &call);
             // One record more for the execution held back, recorded with a
             // signature of the run's step; this one's binding would be the
             // same as the run's.
@@ -7288,7 +7293,7 @@ impl State {
         };
         merge::count(verdict, joined);
         if indirect_audit() {
-            self.audit_indirect(kind == DISPATCH, verdict);
+            self.audit_indirect(kind == DISPATCH, verdict, rest);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::stage("ei.window_bound", &mut mark);

@@ -202,6 +202,23 @@ pub(crate) fn verdict(run: Option<&Run>, call: &Call) -> Verdict {
     }
 }
 
+/// For a call [`verdict`] refused for its binding (`Rebound`, `Constants`):
+/// what the checks after the binding's say (VIREON), `None` if every one of
+/// them would let it join. The verdict tests the binding before the list's
+/// epoch and the record's place, so a refusal for a binding change may
+/// still fail either: only one that passes them all is a join a signature
+/// with root constants, or a binding left as it was, would recover.
+pub(crate) fn after_binding(run: Option<&Run>, call: &Call) -> Option<Verdict> {
+    let run = run?;
+    if !run.settled || call.epoch != run.epoch {
+        Some(Verdict::Unsettled)
+    } else if call.buffer != run.buffer || call.step != run.step || call.at != run.next() {
+        Some(Verdict::Apart)
+    } else {
+        None
+    }
+}
+
 /// A run's execution not recorded yet: the signature it is recorded with
 /// (of the title's stride for one record, of the run's step for more) and
 /// the scratch buffer it reads.
@@ -251,9 +268,12 @@ pub(crate) enum Audit {
     TablesOrViews,
     /// The pipeline, the heaps, or vertex and index buffers differ.
     PipelineOrBuffers,
+    /// Whatever its binding, it would not join: the list's epoch moved, or
+    /// its record is not the one after the run's ([`after_binding`]).
+    FailsAnyway,
 }
 
-static AUDIT: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static AUDIT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 pub(crate) fn audit(why: Audit) {
     AUDIT[why as usize].fetch_add(1, Ordering::Relaxed);
@@ -261,14 +281,15 @@ pub(crate) fn audit(why: Audit) {
 
 /// The frame line of the joining: per frame of the last `frames`.
 pub(crate) fn line(frames: f64) {
-    let [other, back, constants, tables, pipeline] =
-        std::array::from_fn::<f64, 5, _>(|i| AUDIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
-    if other + back + constants + tables + pipeline > 0.0 {
+    let [other, back, constants, tables, pipeline, anyway] =
+        std::array::from_fn::<f64, 6, _>(|i| AUDIT[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if other + back + constants + tables + pipeline + anyway > 0.0 {
         tracing::info!(
             "indirect executions refused for a change of binding, looked at again with the exact state they bind \
-             (VICTORY_INDIRECT_AUDIT=1), per frame: {other:.0} changed only the other kind's bindings, {back:.0} set \
-             theirs and set them back, {constants:.0} differ in root constants only, {tables:.0} in tables or root \
-             views, {pipeline:.0} in pipeline, heaps or vertex and index buffers"
+             (VICTORY_INDIRECT_AUDIT=1), per frame: {anyway:.0} would not join whatever their binding (the list's \
+             epoch moved, or their record is not the next one); of the others, {other:.0} changed only the other \
+             kind's bindings, {back:.0} set theirs and set them back, {constants:.0} differ in root constants only, \
+             {tables:.0} in tables or root views, {pipeline:.0} in pipeline, heaps or vertex and index buffers"
         );
     }
     let [joins, first, between, counted, alone, differs, clamped, rebound, constants, unsettled, apart, joined] =
@@ -387,6 +408,18 @@ mod tests {
 
     #[test]
     fn a_binding_that_changed_the_list_keeps_the_next_apart() {
+        // VIREON: a refusal for a binding change that would fail the later checks anyway.
+        let run = Run::of(&call(3, 0), 7);
+        let mut rebound = call(3, 1);
+        rebound.rebinds[1] += 1;
+        assert_eq!(verdict(Some(&run), &rebound), Verdict::Rebound);
+        assert_eq!(after_binding(Some(&run), &rebound), None, "the binding alone stops it");
+        let far = Call { at: rebound.at + 4096, ..rebound };
+        assert_eq!(verdict(Some(&run), &far), Verdict::Rebound);
+        assert_eq!(after_binding(Some(&run), &far), Some(Verdict::Apart), "not the next record");
+        let moved = Call { epoch: 9, ..rebound };
+        assert_eq!(after_binding(Some(&run), &moved), Some(Verdict::Unsettled), "the epoch moved");
+        assert_eq!(after_binding(None, &rebound), None);
         // Its binding moved the epoch from 7 to 8 (a texture changed state).
         let mut run = Run::of(&call(3, 0), 8);
         assert!(!run.settled);
