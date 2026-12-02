@@ -757,6 +757,78 @@ impl Drop for State {
     }
 }
 
+/// The reflections' miss program per frame (VIREON, [`State::sky_miss_left_out`]): opaque
+/// and alpha runs, water's (and unknown layers') runs, opaque and alpha left out.
+pub(crate) static MISS_PASSES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The rule of [`State::sky_miss_left_out`] for a miss dispatch of `layer` (its first root
+/// constant): opaque and alpha surfaces' rays are left out only without a traced scene (the
+/// stand-in mode), or with `always`; water's never.
+fn miss_left_out(layer: u32, always: bool, traced: bool) -> bool {
+    matches!(layer, crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA) && (always || !traced)
+}
+
+#[cfg(test)]
+mod miss_tests {
+    use super::{miss_left_out, miss_slot};
+    use crate::ambient::{MISS_ALPHA, MISS_OPAQUE};
+
+    #[test]
+    fn the_sky_rule_holds_only_without_a_traced_scene() {
+        let water = 2;
+        assert_ne!(water, MISS_OPAQUE);
+        assert_ne!(water, MISS_ALPHA);
+        // The stand-in mode: opaque and alpha left out, water run.
+        assert!(miss_left_out(MISS_OPAQUE, false, false));
+        assert!(miss_left_out(MISS_ALPHA, false, false));
+        assert!(!miss_left_out(water, false, false));
+        // Traced against a real scene: all run, as on the console.
+        assert!(!miss_left_out(MISS_OPAQUE, false, true));
+        assert!(!miss_left_out(MISS_ALPHA, false, true));
+        assert!(!miss_left_out(water, false, true));
+        // `VICTORY_RAYMISS_LEAVE_OUT=1`: the old rule in every mode; water still runs.
+        assert!(miss_left_out(MISS_OPAQUE, true, true));
+        assert!(!miss_left_out(water, true, true));
+        assert_eq!([miss_slot(MISS_OPAQUE, false), miss_slot(MISS_ALPHA, true), miss_slot(water, false)], [0, 4, 2]);
+    }
+}
+
+/// The [`MISS_PASSES`] slot of a miss dispatch of `layer`, left out or run.
+fn miss_slot(layer: u32, out: bool) -> usize {
+    match (layer, out) {
+        (crate::ambient::MISS_OPAQUE, false) => 0,
+        (crate::ambient::MISS_ALPHA, false) => 1,
+        (crate::ambient::MISS_OPAQUE, true) => 3,
+        (crate::ambient::MISS_ALPHA, true) => 4,
+        _ => 2,
+    }
+}
+
+/// [`MISS_PASSES`] as a line of the frame account, with the mode that decided them.
+pub(crate) fn miss_line(frames: f64) -> Option<String> {
+    let v: [u64; 5] = std::array::from_fn(|i| MISS_PASSES[i].swap(0, Ordering::Relaxed));
+    if v.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let per = |n: u64| n as f64 / frames;
+    let scene = crate::hwrt::scene();
+    Some(format!(
+        "reflection miss passes per frame (VIREON; VICTORY_RAYMISS_KEEP / _LEAVE_OUT): ran opaque {:.2}, alpha {:.2}, water and \
+         others {:.2}; left out opaque {:.2}, alpha {:.2}; rays traced against a real scene: {} (hardware RT {}, last TLAS frame \
+         {}, {} instances, {} naming built BLASes); the card's time of each under its name in the card meter's table",
+        per(v[0]),
+        per(v[1]),
+        per(v[2]),
+        per(v[3]),
+        per(v[4]),
+        crate::pipeline::rays_traced(),
+        crate::hwrt::active(),
+        scene[0],
+        scene[1],
+        if scene[2] == u64::MAX { "unknown".to_owned() } else { scene[2].to_string() },
+    ))
+}
+
 impl State {
     /// Gives back only dynamic slots once this detached list's host fence
     /// has completed. Leave backing state to the original cleanup point.
@@ -5236,8 +5308,20 @@ impl State {
         {
             crate::hwrt::note_dispatch(&s.translated().host.ray_queries);
         }
+        // The reflections' miss passes are timed on the card under names of
+        // their own (VIREON): their cost, run in the traced mode, stands
+        // apart from the rest of the frame in the card meter's table.
+        let miss_span = match p.stages.first().and_then(|s| s.shader.ambient) {
+            Some(crate::ambient::Role::Miss) if crate::cardmeter::on() => list.meter_begin(match self.miss_layer(p) {
+                crate::ambient::MISS_OPAQUE => "reflection miss: opaque",
+                crate::ambient::MISS_ALPHA => "reflection miss: alpha",
+                _ => "reflection miss: water",
+            }),
+            _ => u32::MAX,
+        };
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        list.meter_end(miss_span);
         if crate::barstat::on() {
             let access = self.barstat_access(p, true);
             self.bar.dispatch(access, false);
@@ -5276,11 +5360,27 @@ impl State {
     /// title's denoiser cannot smooth (play session 2026-11-27, the house's parquet). Left out,
     /// those rays keep what the screen-space passes found. Water's are kept: without them its
     /// reflections hold earlier frames' bytes.
+    ///
+    /// VIREON: only in that mode. Where the rays are traced against a real scene (the title's
+    /// structure builder, or hardware ray tracing with a current structure that names built
+    /// BLASes, [`crate::pipeline::rays_traced`]), a ray the march leaves to the miss program
+    /// did miss the scene, and the title's opaque and alpha miss passes run as on the console:
+    /// left out there, reflections of the sky and what the miss program resolves stayed what
+    /// the screen-space passes found. `VICTORY_RAYMISS_LEAVE_OUT=1` leaves them out in every
+    /// mode, as before.
     fn sky_miss_left_out(&self, p: &HostPipeline) -> bool {
         static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        !*KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
-            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
-            && matches!(self.miss_layer(p), crate::ambient::MISS_OPAQUE | crate::ambient::MISS_ALPHA)
+        static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *KEEP.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_KEEP"))
+            || p.stages.first().and_then(|s| s.shader.ambient) != Some(crate::ambient::Role::Miss)
+        {
+            return false;
+        }
+        let layer = self.miss_layer(p);
+        let always = *ALWAYS.get_or_init(|| crate::switch::on("VICTORY_RAYMISS_LEAVE_OUT"));
+        let out = miss_left_out(layer, always, crate::pipeline::rays_traced());
+        MISS_PASSES[miss_slot(layer, out)].fetch_add(1, Ordering::Relaxed);
+        out
     }
 
     /// The stand-in for the indirect light after a dispatch of `p`

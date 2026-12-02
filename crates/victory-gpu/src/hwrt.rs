@@ -117,6 +117,31 @@ pub(crate) fn active() -> bool {
     requested() && manager().is_some()
 }
 
+/// The structure the title's rays are traced against (VIREON): the frame of
+/// the last TLAS built with instances, its instances, and the card's last
+/// count of instances that named a built BLAS (`u64::MAX`: not read back).
+static SCENE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// Whether hardware RT traces the title's rays against a real scene now: a
+/// TLAS with instances was built this frame or the one before, and the card
+/// found built BLASes behind its instances (or could not say). Not with a
+/// structure that is empty, stale, or names nothing built: every ray of it
+/// misses, and the title's miss passes would give each the sky
+/// (`crate::draw`'s reflection miss rule goes by this).
+pub(crate) fn scene_valid() -> bool {
+    if !active() {
+        return false;
+    }
+    let frame = SCENE[0].load(Ordering::Relaxed);
+    frame != 0 && crate::frame::current() <= frame + 1 && SCENE[1].load(Ordering::Relaxed) != 0 && SCENE[2].load(Ordering::Relaxed) != 0
+}
+
+/// [`SCENE`] as numbers for the log: frame, instances, instances that
+/// named a built BLAS.
+pub(crate) fn scene() -> [u64; 3] {
+    std::array::from_fn(|i| SCENE[i].load(Ordering::Relaxed))
+}
+
 // ---------------------------------------------------------------------------
 // Xbox GDK / D3D12 DXR ABI structs (verified against XboxBvhBuilder.dll)
 // ---------------------------------------------------------------------------
@@ -3836,6 +3861,10 @@ impl HwRtManager {
             self.emit_postbuild(list, &list4, dest_as.gpu_va, info.ResultDataMaxSizeInBytes, &b.postbuild);
             STATS[13].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             let tlas_n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
+            if inputs.NumDescs != 0 {
+                SCENE[0].store(crate::frame::current().max(1), Ordering::Relaxed);
+                SCENE[1].store(u64::from(inputs.NumDescs), Ordering::Relaxed);
+            }
             // The card's counts are copied back at every TLAS build (32
             // bytes): the 5 s line reads its instances masked for a BLAS
             // not built yet (`report_line`).
@@ -3891,6 +3920,9 @@ impl HwRtManager {
                         (0, 0, 0)
                     }
                 };
+                // (No read back yet: not known, taken as found.)
+                let found = if self.pool.lock().unwrap_or_else(|e| e.into_inner()).stats_rb.is_some() { u64::from(remap_matched) } else { u64::MAX };
+                SCENE[2].store(found, Ordering::Relaxed);
                 if !(tlas_n <= 5 || tlas_n.is_multiple_of(600)) {
                     return;
                 }

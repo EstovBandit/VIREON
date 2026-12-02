@@ -12645,6 +12645,21 @@ impl HostList {
         }
     }
 
+    /// A span of the card's time named `name` begins here (VIREON): a pair
+    /// of the card meter sent with this list ([`HostList::meter_end`]).
+    pub(crate) fn meter_begin(&self, name: &str) -> u32 {
+        let pair = crate::cardmeter::begin_named(&self.list, name).raw();
+        if pair != u32::MAX {
+            self.meter_pairs.lock().unwrap_or_else(|e| e.into_inner()).push(pair);
+        }
+        pair
+    }
+
+    /// The span [`HostList::meter_begin`] gave ends here.
+    pub(crate) fn meter_end(&self, pair: u32) {
+        crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(pair));
+    }
+
     /// Notes a pipeline the list binds.
     pub(crate) fn used_pipeline(&self, name: &str) {
         {
@@ -13847,6 +13862,9 @@ fn refresh_split_line(frames: f64) {
         tracing::info!("{line}");
     }
     if let Some(line) = crate::texture::ownership_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = crate::draw::miss_line(frames) {
         tracing::info!("{line}");
     }
     if let Some(line) = passes_line(frames) {

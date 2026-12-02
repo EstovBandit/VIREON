@@ -405,6 +405,16 @@ pub(crate) fn rays_found() -> bool {
     builder_runs() || crate::hwrt::active()
 }
 
+/// Whether the title's rays are traced against a real scene this frame
+/// (VIREON): its structure builder runs, or hardware ray tracing has a
+/// current structure that names built BLASes ([`crate::hwrt::scene_valid`]).
+/// Narrower than [`rays_found`], which is true as soon as hardware ray
+/// tracing is on.
+#[cfg(windows)]
+pub(crate) fn rays_traced() -> bool {
+    builder_runs() || crate::hwrt::scene_valid()
+}
+
 /// At a dispatch of a builder pipeline: whether the builder runs (see
 /// [`Builder`]).
 #[cfg(windows)]
