@@ -457,6 +457,10 @@ impl Tiled {
     /// recorded before has claimed: the caller's list writes them with
     /// zeros before the card's own write, so that what the write does not
     /// cover is not what the tiles' last owner left.
+    /// (VIREON: no longer the runtime's rule, which decides at submission,
+    /// `crate::texture::levels_to_zero`; kept for the tests of the claim
+    /// bookkeeping that `unclaim` still serves.)
+    #[cfg(test)]
     pub(crate) fn claim(&self, levels: u32) -> u32 {
         let fresh = self.without(levels);
         fresh & !self.claimed.fetch_or(fresh, Ordering::Relaxed)

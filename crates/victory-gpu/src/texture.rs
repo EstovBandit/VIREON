@@ -2520,29 +2520,6 @@ fn fill_plane(
     });
 }
 
-/// Levels on demand: the levels a list claimed for its zeros
-/// (`crate::tiles::Tiled::claim`), held by the list's submission-time
-/// step. A list that is reset without having been submitted gives the
-/// claim up, or the next list that writes those levels would send no zeros
-/// and what its write does not cover would be what the tiles' last owner
-/// left.
-struct Claimed {
-    on_demand: crate::resource::OnDemand,
-    fresh: u32,
-    ran: std::sync::atomic::AtomicBool,
-}
-
-impl Drop for Claimed {
-    fn drop(&mut self) {
-        if self.fresh != 0
-            && !*self.ran.get_mut()
-            && let Some(tiled) = self.on_demand.tiled()
-        {
-            tiled.unclaim(self.fresh);
-        }
-    }
-}
-
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
@@ -2618,7 +2595,7 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
 /// resident and cleared while the list was recorded, and sent over the bus
 /// again. The buffer grows by powers of two; one outgrown stays, as a list
 /// recorded with it may not have run.
-fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+pub(crate) fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_ZEROS").is_none_or(|v| v != "0")) || size > 256 << 20 {
         return None;
@@ -2672,17 +2649,22 @@ fn shared_zeros(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
 }
 
 /// Levels on demand (`crate::tiles`): the card itself is about to write
-/// title texture `resource` in `list` (a copy or a resolve into level
+/// title texture `resource` in `list` (a copy or a resolve into host level
 /// `level`, or into every level). If its host copy `texture` was made
 /// without memory, the levels written get theirs when the list is
-/// submitted, ahead of it on the queue; the ones that have none yet are
-/// first written with zeros, here in the same list, so that what the
-/// card's write does not cover is not what the tiles' last owner left.
-/// To be called before the list is brought to the state of that write.
-/// shortcut: two lists that write the same new level, submitted in the
-/// other order than recorded, lose the first one's write under the zeros
-/// of the other; so does an upload recorded and not yet submitted.
+/// submitted, ahead of it on the queue, and the ones that have none yet are
+/// first written with zeros there, so that what the card's write does not
+/// cover is not what the tiles' last owner left
+/// ([`card_written_at_submission`]).
+///
+/// VIREON: decided at submission, in submission order, not when the list
+/// is recorded. A list recorded first claimed the level and recorded zeros
+/// in its body; one recorded later sent none. Submitted the other way round
+/// the first list's zeros landed on the later one's write, and that write
+/// was lost (two partial writes into one new level, or a bake's levels
+/// recorded on two threads).
 pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resource, level: Option<u32>) {
+    let _ = texture;
     let Some(on_demand) = crate::resource::host_tiled(resource) else {
         return;
     };
@@ -2696,74 +2678,159 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
     if levels == 0 {
         return;
     }
-    let fresh = tiled.claim(levels);
-    // Of them, the ones whose zeros could not be recorded.
-    let mut unzeroed = if host().is_none() { fresh } else { 0 };
-    if fresh != 0
-        && let Some(host) = host()
-    {
-        const COPY_DEST: u32 = 0x400;
-        crate::list::ensure_state(list, resource, COPY_DEST);
-        // SAFETY: a live resource.
-        let d = unsafe { texture.GetDesc() };
-        for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
-            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-            let mut bytes = 0u64;
-            // SAFETY: outputs for one subresource.
-            unsafe {
-                host.device
-                    .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
-            }
-            let made = shared_zeros(host, bytes).or_else(|| {
-                let (buffer, data) = list.upload(host, bytes)?;
-                // SAFETY: a mapped buffer of `bytes` bytes, just made.
-                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-                Some(buffer)
-            });
-            let Some(buffer) = made else {
-                // (With the levels that share its tiles, if it is one of
-                // the small ones.)
-                unzeroed |= tiled.with_level(level);
-                continue;
-            };
+    let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
+    list.defer_card_levels(on_demand, levels, memory);
+}
+
+/// Of the levels a list's card writes go into (`written`), those its
+/// submission writes with zeros first: the ones without tiles when it is
+/// submitted (`without`). The first list submitted that writes a new level
+/// zeroes it; a list submitted after it finds tiles and sends none, whatever
+/// the order they were recorded in. (A pure rule: [`zero_order_tests`].)
+pub(crate) fn levels_to_zero(without: u32, written: u32) -> u32 {
+    without & written
+}
+
+/// Zeros a list's prelude writes into new levels of a host copy before the
+/// list's own card writes ([`card_written_at_submission`]): the levels and
+/// their footprints, and the buffer of zeros (shared, as large as the
+/// largest).
+pub(crate) struct ZeroLevels {
+    pub(crate) copy: Arc<crate::resource::HostTexture>,
+    parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    zeros: ID3D12Resource,
+}
+
+/// Since the start: levels zeroed at submission, card writes into new
+/// levels left without tiles because no zeros could be had.
+pub(crate) static ZERO_FILLS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl ZeroLevels {
+    /// Records the zeros into the host copy, in the copy destination state.
+    pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        for &(level, footprint) in &self.parts {
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
-                pResource: unsafe { std::mem::transmute_copy(texture) },
+                pResource: unsafe { std::mem::transmute_copy(&self.copy.texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: level },
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above; as in [`zeros`].
-                pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&self.zeros) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
             };
             // SAFETY: an open list; both locations name live resources.
-            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
-    // A new level without its zeros gets no tiles from this list: the
-    // card's write into it is lost (the level reads zeros, as before the
-    // write), which is less wrong than a part write over what the tiles'
-    // last owner left. The next list that writes it claims it again.
-    unzeroed &= fresh;
-    if unzeroed != 0 {
-        tiled.unclaim(unzeroed);
+}
+
+/// At a list's submission, in submission order, for the card writes it
+/// recorded into `levels` of a host copy made without memory: the levels
+/// without tiles now are given theirs ahead of the list, with zeros on the
+/// list's prelude first (returned). A level whose zeros cannot be had gets
+/// no tiles: the card's write into it is lost (it reads zeros, as before the
+/// write), which is less wrong than a part write over what the tiles' last
+/// owner left; the next list that writes it tries again.
+pub(crate) fn card_written_at_submission(on_demand: &crate::resource::OnDemand, levels: u32, memory: u64) -> Option<ZeroLevels> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let tiled = on_demand.tiled()?;
+    let host = host()?;
+    let fresh = levels_to_zero(tiled.without(levels), levels);
+    let mut levels = levels;
+    let mut zero = None;
+    if fresh != 0 {
+        let copy = on_demand.copy().clone();
+        // SAFETY: a live resource.
+        let d = unsafe { copy.texture.GetDesc() };
+        let mut parts = Vec::new();
+        let mut most = 0u64;
+        for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
+            let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let mut bytes = 0u64;
+            // SAFETY: outputs for one subresource.
+            unsafe { host.device.GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes)) };
+            most = most.max(bytes);
+            parts.push((level, footprint));
+        }
+        match shared_zeros(host, most) {
+            Some(zeros) => zero = Some(ZeroLevels { copy, parts, zeros }),
+            None => {
+                levels &= !fresh;
+                ZERO_FILLS[1].fetch_add(u64::from(fresh.count_ones()), Relaxed);
+            }
+        }
     }
-    let levels = levels & !unzeroed;
-    if levels == 0 {
-        return;
+    if levels != 0 {
+        on_demand.card_wrote(levels, memory);
     }
-    let memory = crate::resource::texture_memory(resource).map_or(0, |(memory, _)| memory as u64);
-    let step = Claimed {
-        on_demand,
-        fresh: fresh & !unzeroed,
-        ran: std::sync::atomic::AtomicBool::new(false),
-    };
-    list.defer_host(move || {
-        step.ran.store(true, std::sync::atomic::Ordering::Relaxed);
-        step.on_demand.card_wrote(levels, memory);
-    });
+    // A level the card gave no tiles to drops the write and needs no zeros.
+    if let Some(z) = &mut zero {
+        let backed = fresh & !tiled.without(fresh);
+        z.parts.retain(|&(level, _)| backed & (1 << level) != 0);
+        ZERO_FILLS[0].fetch_add(z.parts.len() as u64, Relaxed);
+        if z.parts.is_empty() {
+            zero = None;
+        }
+    }
+    zero
+}
+
+/// The rule of [`levels_to_zero`] in a model of one level's texels: two
+/// partial card writes into one new level, recorded A then B on two lists,
+/// submitted B then A; and a level of the packed tail.
+#[cfg(test)]
+mod zero_order_tests {
+    use super::levels_to_zero;
+
+    /// One level of eight texels: 0 unknown (the tiles' last owner's), else a writer.
+    struct Level {
+        texels: [u8; 8],
+        tiled: bool,
+    }
+
+    impl Level {
+        /// A list's submission: zeros where `zero_first` says, then its write.
+        fn run(&mut self, zero_first: bool, write: (std::ops::Range<usize>, u8)) {
+            if zero_first {
+                self.texels = [b'0'; 8];
+            }
+            self.tiled = true;
+            self.texels[write.0].fill(write.1);
+        }
+    }
+
+    #[test]
+    fn two_partial_writes_submitted_out_of_record_order_both_survive() {
+        let mut level = Level { texels: [0; 8], tiled: false };
+        let a = (0..3, b'A');
+        let b = (5..8, b'B');
+        // Submitted B first, then A: each decides at its submission.
+        for write in [b, a] {
+            let without = u32::from(!level.tiled);
+            level.run(levels_to_zero(without, 1) != 0, write);
+        }
+        assert_eq!(&level.texels, b"AAA00BBB");
+        // The old rule decided when recorded: A (recorded first) claimed the zeros, B sent
+        // none; submitted B then A, A's zeros covered B.
+        let mut old = Level { texels: [0; 8], tiled: false };
+        old.run(false, (5..8, b'B'));
+        old.run(true, (0..3, b'A'));
+        assert_eq!(&old.texels, b"AAA00000", "the race this replaces");
+    }
+
+    #[test]
+    fn a_packed_tail_is_zeroed_once_with_every_level_in_it() {
+        // Levels 4..8 share their tiles: a write into level 6 writes the group.
+        let packed = 0b1111_0000u32;
+        let mut without = 0b1111_1111u32;
+        let first = levels_to_zero(without, packed);
+        assert_eq!(first, packed);
+        without &= !first;
+        assert_eq!(levels_to_zero(without, packed), 0, "the next list's write into level 5 sends none");
+    }
 }
 
 /// Bink writes its luma plane as `R8_UNORM` (already recognised exactly) and

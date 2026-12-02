@@ -5407,6 +5407,11 @@ impl OnDemand {
         self.0.tiled.as_ref()
     }
 
+    /// The host copy.
+    pub(crate) fn copy(&self) -> &std::sync::Arc<HostTexture> {
+        &self.0
+    }
+
     /// [`crate::tiles::Tiled::uploaded`]; `memory`: where the texture's
     /// title memory starts (its slots are made again if the first level
     /// they may show changed).
@@ -5951,29 +5956,163 @@ pub(crate) fn same_extent(title: (u64, u32), level: u32, host: (u64, u32), host_
 /// level B is its level L − B, not L.
 #[cfg(windows)]
 pub(crate) fn host_target<'a>(this: This, sub: u32) -> Option<(&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource, u32)> {
-    use windows::core::Interface;
-    let texture = host_resource(this)?;
-    let copy = made_copy(this)?;
-    // (Replaced between the two: asked again at the next copy.)
-    if copy.texture.as_raw() != texture.as_raw() {
-        return None;
+    let e = endpoint(this, sub).ok()?;
+    // SAFETY: as in `host_resource`: the resource holds its host copy until
+    // the title releases it, and lists that name it hold it past that.
+    Some((unsafe { &*std::ptr::from_ref(&e.copy.texture) }, e.sub))
+}
+
+/// Why a title texture's subresource has no place in its host copy
+/// (VIREON, [`endpoint`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Missing {
+    /// No host copy (not a texture, or none could be made).
+    NoCopy,
+    /// The host copy begins at a later level than this one (held levels).
+    NotHeld,
+    /// The host copy's level is not as large as the title's.
+    OtherExtent,
+    /// Past the host copy's slices and planes.
+    OtherPlane,
+}
+
+/// Title subresource `sub` of a texture of `levels` levels whose level 0 is
+/// `title` (width, height), in a host copy whose level 0 is title level
+/// `base`, of `host_levels` levels, `slices` slices (a volume: 1), `planes`
+/// planes and level-0 size `host`: its index in the host copy, its host
+/// level, and that level's extent (VIREON). One translation for every
+/// texture endpoint: copies, read backs, resolves, self-copy checks and
+/// ownership.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn map_endpoint(
+    sub: u32,
+    levels: u32,
+    title: (u64, u32),
+    base: u32,
+    host_levels: u32,
+    slices: u32,
+    planes: u32,
+    host: (u64, u32),
+) -> Result<(u32, u32, (u32, u32)), Missing> {
+    let (levels, host_levels) = (levels.max(1), host_levels.max(1));
+    if sub % levels < base {
+        return Err(Missing::NotHeld);
     }
+    let host_sub = host_subresource(sub, levels, base, host_levels).ok_or(Missing::NotHeld)?;
+    if host_sub / host_levels >= slices.max(1) * planes.max(1) {
+        return Err(Missing::OtherPlane);
+    }
+    let level = host_sub % host_levels;
+    if !same_extent(title, sub % levels, host, level) {
+        return Err(Missing::OtherExtent);
+    }
+    let side = |v: u64| u32::try_from((v >> level.min(63)).max(1)).unwrap_or(u32::MAX);
+    Ok((host_sub, level, (side(host.0), side(u64::from(host.1)))))
+}
+
+/// A title texture's subresource as one host copy holds it (VIREON): that
+/// copy (one generation, held), the subresource's index and level there, and
+/// the level's extent in texels.
+#[cfg(windows)]
+pub(crate) struct Endpoint {
+    pub(crate) copy: std::sync::Arc<HostTexture>,
+    pub(crate) sub: u32,
+    pub(crate) level: u32,
+    pub(crate) extent: (u32, u32),
+}
+
+/// Since the start (VIREON): texture endpoints translated, those whose host
+/// index differs from the title's, host copies grown to hold a level an
+/// endpoint needed, and endpoints left out for want of a place (the copy,
+/// read back or resolve not made).
+#[cfg(windows)]
+pub(crate) static ENDPOINTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Title texture `this`'s subresource `sub` in its host copy (made now if
+/// need be) ([`map_endpoint`]).
+#[cfg(windows)]
+pub(crate) fn endpoint(this: This, sub: u32) -> Result<Endpoint, Missing> {
+    let copy = host_copy(this).ok_or(Missing::NoCopy)?;
     let r = resource(this);
-    let levels = u32::from(r.desc.mip_levels).max(1);
     // SAFETY: a live texture.
-    let d = unsafe { texture.GetDesc() };
-    let host_levels = u32::from(d.MipLevels).max(1);
+    let d = unsafe { copy.texture.GetDesc() };
     let slices = if d.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         1
     } else {
         u32::from(d.DepthOrArraySize).max(1)
     };
-    let planes = crate::device::planes(d.Format.0 as u32)?;
-    let host_sub = host_subresource(sub, levels, copy.base, host_levels)?;
-    // Each plane contains every array slice (or one slice for a 3D texture).
-    (host_sub / host_levels < slices * planes
-        && same_extent((r.desc.width, r.desc.height), sub % levels, (d.Width, d.Height), host_sub % host_levels))
-    .then_some((texture, host_sub))
+    let planes = crate::device::planes(d.Format.0 as u32).ok_or(Missing::OtherPlane)?;
+    let (sub, level, extent) = map_endpoint(
+        sub,
+        u32::from(r.desc.mip_levels),
+        (r.desc.width, r.desc.height),
+        copy.base,
+        u32::from(d.MipLevels),
+        slices,
+        planes,
+        (d.Width, d.Height),
+    )?;
+    Ok(Endpoint { copy, sub, level, extent })
+}
+
+/// The subresources of title texture `this` (levels times array layers; a
+/// volume is one layer), of its first plane.
+#[cfg(windows)]
+pub(crate) fn title_subresources(this: This) -> u32 {
+    let d = &resource(this).desc;
+    let layers = if d.dimension == 4 { 1 } else { u32::from(d.depth_or_array_size).max(1) };
+    u32::from(d.mip_levels).max(1) * layers
+}
+
+/// [`endpoint`], and where the host copy does not hold the level, the copy
+/// grown to hold it ([`want_level`]: made again with the level, filled at
+/// this use) and asked again. Counted in [`ENDPOINTS`]; what is still
+/// missing is the caller's explicit fallback.
+#[cfg(windows)]
+pub(crate) fn endpoint_grown(this: This, sub: u32) -> Result<Endpoint, Missing> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let made = match endpoint(this, sub) {
+        Err(Missing::NotHeld) => {
+            let levels = u32::from(resource(this).desc.mip_levels).max(1);
+            want_level(this, sub % levels);
+            let again = endpoint(this, sub);
+            if again.is_ok() {
+                ENDPOINTS[2].fetch_add(1, Relaxed);
+            }
+            again
+        }
+        made => made,
+    };
+    match &made {
+        Ok(e) => {
+            ENDPOINTS[0].fetch_add(1, Relaxed);
+            if e.sub != sub {
+                ENDPOINTS[1].fetch_add(1, Relaxed);
+            }
+        }
+        Err(_) => {
+            ENDPOINTS[3].fetch_add(1, Relaxed);
+        }
+    }
+    made
+}
+
+/// Notes an endpoint left out ([`ENDPOINTS`]`[3]`), said for the first few.
+#[cfg(windows)]
+pub(crate) fn endpoint_left_out(this: This, sub: u32, why: Missing, what: &str) {
+    let n = ENDPOINTS[3].load(std::sync::atomic::Ordering::Relaxed);
+    if n <= 16 || n.is_multiple_of(1024) {
+        let base = made_copy(this).map(|c| c.base);
+        tracing::warn!(
+            texture = ?this,
+            subresource = sub,
+            base = ?base,
+            ?why,
+            left_out = n,
+            what,
+            "a texture copy left out: the title's subresource has no place in the host copy (VIREON endpoint translation)"
+        );
+    }
 }
 
 /// Copies into views placed over a texture the host copied into
@@ -9415,5 +9554,173 @@ mod vireon_cap_tests {
         assert_eq!(dynamic_cap_from(budget, used, textures, 0, keep), before);
         // Never below zero, whatever the inputs.
         assert_eq!(dynamic_cap_from(1000 * MB, 9000 * MB, 0, 0, keep), 0);
+    }
+}
+
+/// The one texture endpoint translation ([`map_endpoint`], VIREON): host copies that begin at
+/// a later level (held levels), rebased sources and destinations, aliases, and a real D3D12
+/// copy and read back of coloured levels on the software adapter.
+#[cfg(test)]
+mod endpoint_tests {
+    use super::{Missing, map_endpoint};
+
+    /// A 64x64 title texture of seven levels.
+    const TITLE: (u64, u32) = (64, 64);
+
+    #[test]
+    fn guest_mip_three_is_host_mip_zero() {
+        // Host copy from title level 3: 8x8, four levels.
+        let at = |sub| map_endpoint(sub, 7, TITLE, 3, 4, 1, 1, (8, 8));
+        assert_eq!(at(3), Ok((0, 0, (8, 8))));
+        assert_eq!(at(6), Ok((3, 3, (1, 1))));
+        assert_eq!(at(2), Err(Missing::NotHeld));
+        // The title's index named the host copy's level 3 (1x1) before: another level.
+        assert_ne!(at(3).unwrap().0, 3);
+    }
+
+    #[test]
+    fn arrays_planes_and_extents() {
+        // Two layers: title subresource 7 + 4 is layer 1's level 4: host 1 * 4 + 1.
+        let at = |sub| map_endpoint(sub, 7, TITLE, 3, 4, 2, 1, (8, 8));
+        assert_eq!(at(11).map(|e| e.0), Ok(5));
+        assert_eq!(at(14).map(|e| e.0), Err(Missing::OtherPlane));
+        // A host copy whose level is not the title's size.
+        assert_eq!(map_endpoint(3, 7, TITLE, 3, 4, 1, 1, (16, 16)), Err(Missing::OtherExtent));
+        // Two planes: the second plane's subresources follow the first's.
+        assert_eq!(map_endpoint(7 + 3, 7, TITLE, 3, 4, 1, 2, (8, 8)).map(|e| e.0), Ok(4));
+    }
+
+    /// A source copy from level 2 and a destination copy from level 3: one title subresource,
+    /// two host indices.
+    #[test]
+    fn source_and_destination_rebase_on_their_own() {
+        let src = |sub| map_endpoint(sub, 7, TITLE, 2, 5, 1, 1, (16, 16));
+        let dst = |sub| map_endpoint(sub, 7, TITLE, 3, 4, 1, 1, (8, 8));
+        for mip in 3..7 {
+            let (s, d) = (src(mip).unwrap(), dst(mip).unwrap());
+            assert_eq!((s.0, d.0), (mip - 2, mip - 3));
+            assert_eq!(s.2, d.2, "the same level size on both sides");
+        }
+    }
+
+    /// Two title textures over one host copy (aliases): a texture of seven levels and one of
+    /// four that begins where its level 3 does. Their subresources 3 and 0 are one host
+    /// subresource: a copy between them is a self-copy, whatever the title's indices.
+    #[test]
+    fn aliases_meet_at_one_host_subresource() {
+        let a = map_endpoint(3, 7, TITLE, 3, 4, 1, 1, (8, 8)).unwrap();
+        let b = map_endpoint(0, 4, (8, 8), 0, 4, 1, 1, (8, 8)).unwrap();
+        assert_eq!(a.0, b.0);
+    }
+
+    /// On the software adapter: coloured levels in a source host copy from title level 2,
+    /// copied through their endpoints into a destination host copy from title level 3, and
+    /// read back. Each destination level holds its own title level's colour.
+    #[cfg(windows)]
+    #[test]
+    fn warp_endpoint_copies_land_in_their_levels() {
+        use crate::indirect::tests::WarpHarness;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(mut gpu) = WarpHarness::new() else {
+            assert!(std::env::var_os("VIREON_REQUIRE_WARP").is_none(), "no WARP adapter");
+            return;
+        };
+        let colour = |mip: u32| [mip as u8 * 30, 255 - mip as u8 * 30, 7, 255];
+        // SAFETY: every resource lives until the harness fence completes; states agree.
+        unsafe {
+            let texture = |size: u32, levels: u16| {
+                let mut t: Option<ID3D12Resource> = None;
+                gpu.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(size),
+                            Height: size,
+                            DepthOrArraySize: 1,
+                            MipLevels: levels,
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut t,
+                    )
+                    .unwrap();
+                t.unwrap()
+            };
+            let (src, dst) = (texture(16, 5), texture(8, 4));
+            let footprints = |t: &ID3D12Resource, n: u32| {
+                let d = t.GetDesc();
+                let mut f = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); n as usize];
+                let mut total = 0;
+                gpu.device.GetCopyableFootprints(&d, 0, n, 0, Some(f.as_mut_ptr()), None, None, Some(&mut total));
+                (f, total)
+            };
+            let location = |t: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(t),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            let placed = |b: &ID3D12Resource, f: D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(b),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: f },
+            };
+            // The source's five levels are title levels 2 to 6, each its colour.
+            let (fs, total) = footprints(&src, 5);
+            let (upload, data, _) = gpu.upload_buffer(total);
+            for (k, f) in fs.iter().enumerate() {
+                let c = colour(k as u32 + 2);
+                for y in 0..f.Footprint.Height {
+                    for x in 0..f.Footprint.Width {
+                        let at = f.Offset as usize + (y * f.Footprint.RowPitch + x * 4) as usize;
+                        std::ptr::copy_nonoverlapping(c.as_ptr(), data.add(at), 4);
+                    }
+                }
+                gpu.list.CopyTextureRegion(&location(&src, k as u32), 0, 0, 0, &placed(&upload, *f), None);
+            }
+            let to_source = |t: &ID3D12Resource| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(t),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            gpu.list.ResourceBarrier(&[to_source(&src)]);
+            // Title levels 3 to 6, copied through their endpoints.
+            for mip in 3..7 {
+                let s = map_endpoint(mip, 7, TITLE, 2, 5, 1, 1, (16, 16)).unwrap();
+                let d = map_endpoint(mip, 7, TITLE, 3, 4, 1, 1, (8, 8)).unwrap();
+                gpu.list.CopyTextureRegion(&location(&dst, d.0), 0, 0, 0, &location(&src, s.0), None);
+            }
+            gpu.list.ResourceBarrier(&[to_source(&dst)]);
+            let (fd, total) = footprints(&dst, 4);
+            let (readback, out, _) = gpu.shared_buffer(total);
+            for (k, f) in fd.iter().enumerate() {
+                gpu.list.CopyTextureRegion(&placed(&readback, *f), 0, 0, 0, &location(&dst, k as u32), None);
+            }
+            gpu.submit_and_wait();
+            for (k, f) in fd.iter().enumerate() {
+                let want = colour(k as u32 + 3);
+                assert_eq!(f.Footprint.Width, (8u32 >> k).max(1), "the read back's footprint is the level's");
+                for y in 0..f.Footprint.Height {
+                    for x in 0..f.Footprint.Width {
+                        let at = f.Offset as usize + (y * f.Footprint.RowPitch + x * 4) as usize;
+                        let got = std::slice::from_raw_parts(out.add(at), 4);
+                        assert_eq!(got, want, "destination level {k} (title level {}) at ({x},{y})", k + 3);
+                    }
+                }
+            }
+            drop(readback);
+        }
     }
 }

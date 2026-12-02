@@ -1591,14 +1591,24 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 return;
             }
             crate::texture::host_written(dst);
-            list.note_gpu_written(dst, crate::texture::Written::Whole);
             crate::texture::host_write_listed(list, dst);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
-            // SAFETY: an open list and live textures.
-            unsafe { list.list.CopyResource(to, from) };
+            // SAFETY: live textures.
+            let (a, b) = unsafe { (to.GetDesc(), from.GetDesc()) };
+            if (a.Width, a.Height, a.DepthOrArraySize, a.MipLevels, a.Format) == (b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format) {
+                list.note_gpu_written(dst, crate::texture::Written::Whole);
+                // SAFETY: an open list and live textures laid out alike.
+                unsafe { list.list.CopyResource(to, from) };
+            } else {
+                // VIREON: host copies laid out otherwise (one begins at a later
+                // level: held levels). D3D12 refuses a whole copy between them
+                // and the list does not close; each title subresource both hold
+                // is copied on its own, through its endpoints.
+                copy_by_subresource(list, dst, src);
+            }
             // As for a region copy (`crate::resource::placed_twins`).
             for (twin, twin_levels) in crate::resource::placed_twins(dst) {
                 // A whole copy only into a twin of as many levels and a format
@@ -1644,6 +1654,43 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
     }
     #[cfg(not(windows))]
     let _ = (this, dst, src);
+}
+
+/// A whole copy between title textures whose host copies are laid out
+/// otherwise ([`copy_resource`], VIREON): every title subresource of the
+/// destination copied from the source's through their endpoints
+/// ([`crate::resource::endpoint`]). One either side does not hold is left
+/// out and counted, and the destination is then no longer told apart
+/// ([`crate::texture::Written::Unresolved`]).
+#[cfg(windows)]
+fn copy_by_subresource(list: &crate::host::HostList, dst: This, src: This) {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_TEXTURE_COPY_LOCATION, D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+    let mut left_out = false;
+    for sub in 0..crate::resource::title_subresources(dst) {
+        let (to, from) = match (crate::resource::endpoint(dst, sub), crate::resource::endpoint(src, sub)) {
+            (Ok(a), Ok(b)) if a.extent == b.extent => (a, b),
+            (a, b) => {
+                let why = a.err().or(b.err()).unwrap_or(crate::resource::Missing::OtherExtent);
+                crate::resource::ENDPOINTS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::resource::endpoint_left_out(dst, sub, why, "whole copy, subresource by subresource");
+                left_out = true;
+                continue;
+            }
+        };
+        let location = |texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let (t, f) = (location(&to.copy.texture, to.sub), location(&from.copy.texture, from.sub));
+        list.note_gpu_written_copy(to.copy.clone(), crate::texture::Written::Region { sub: to.sub, rect: None });
+        // SAFETY: an open list; both subresources of live textures, of one size.
+        unsafe { list.list.CopyTextureRegion(&t, 0, 0, 0, &f, None) };
+    }
+    if left_out {
+        list.note_gpu_written(dst, crate::texture::Written::Unresolved);
+    }
 }
 
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
@@ -1717,7 +1764,7 @@ extern "system" fn copy_texture_region(
         };
         #[cfg(feature = "diagnostics")]
         let mut laps = CopyLaps::new();
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let Some(_to) = crate::resource::host_resource(dst.resource) else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1759,9 +1806,26 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        // VIREON: the destination's host copy, its index and level there,
+        // once, for the copy, the self-copy check, ownership and the levels
+        // on demand ([`crate::resource::endpoint`]). The title's index was
+        // given to D3D12 before, also where the host copy begins at a later
+        // level (held levels): the copy went into another level, or one
+        // D3D12 refuses.
+        let dst_end = match crate::resource::endpoint_grown(dst.resource, dst.footprint.offset as u32) {
+            Ok(e) => e,
+            Err(why) => {
+                crate::resource::endpoint_left_out(dst.resource, dst.footprint.offset as u32, why, "copy destination");
+                list.note_gpu_written(dst.resource, crate::texture::Written::Unresolved);
+                return;
+            }
+        };
+        let to = &dst_end.copy.texture;
         let mut from = src;
         // Both sides are the same subresource of one host texture (set below).
         let mut same = false;
+        // The source's endpoint, held while the copy is recorded.
+        let mut _source = None;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
         let mut read = None;
@@ -1795,17 +1859,24 @@ extern "system" fn copy_texture_region(
             }
             _upload = buffer;
         } else {
-            let Some(texture) = crate::resource::host_resource(src.resource) else {
-                return;
+            // VIREON: the source's host copy and its index there, once
+            // ([`crate::resource::endpoint`]); the copy names that index.
+            let source = match crate::resource::endpoint_grown(src.resource, src.footprint.offset as u32) {
+                Ok(e) => e,
+                Err(why) => {
+                    crate::resource::endpoint_left_out(src.resource, src.footprint.offset as u32, why, "copy source");
+                    // The destination's GPU write is not made: it keeps the
+                    // whole-texture rule, as nothing of it is known.
+                    list.note_gpu_written(dst.resource, crate::texture::Written::Unresolved);
+                    return;
+                }
             };
-            // The same subresource of one host texture on both sides (two
-            // title textures over one memory): not a copy the host allows.
-            // The states and the copy are left out below; the rest is
-            // noted as before.
-            same = texture.as_raw() == to.as_raw()
-                && src.kind != FOOTPRINT
-                && dst.kind != FOOTPRINT
-                && src.footprint.offset as u32 == dst.footprint.offset as u32;
+            // The same subresource of one host copy on both sides (two
+            // title textures over one memory, also with other indices, or
+            // other levels counts): not a copy the host allows. The states
+            // and the copy are left out below; the rest is noted as before.
+            same = std::sync::Arc::ptr_eq(&dst_end.copy, &source.copy) && dst_end.sub == source.sub;
+            let texture = &source.copy.texture;
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1814,6 +1885,8 @@ extern "system" fn copy_texture_region(
                 ensure_state(list, src.resource, COPY_SOURCE);
             }
             from.resource = texture.as_raw().cast_const().cast();
+            from.footprint.offset = u64::from(source.sub);
+            _source = Some(source);
         }
         #[cfg(feature = "diagnostics")]
         laps.lap(1);
@@ -1859,7 +1932,7 @@ extern "system" fn copy_texture_region(
         // of this list (`crate::tiles`): the title's bake copies each level
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
-        crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
+        crate::texture::card_writes(list, dst.resource, to, Some(dst_end.level));
         #[cfg(feature = "diagnostics")]
         laps.lap(3);
         if same {
@@ -1875,13 +1948,12 @@ extern "system" fn copy_texture_region(
         // What of it, by subresource and region ([`crate::texture::GpuWritten`]);
         // a copy whose host subresource is not known is unresolved.
         let region = copy_region(&src, x, y, z, source_box);
-        let written = crate::resource::host_target(dst.resource, dst.footprint.offset as u32)
-            .map_or(crate::texture::Written::Unresolved, |(_, sub)| crate::texture::Written::Region { sub, rect: region });
-        list.note_gpu_written(dst.resource, written);
+        list.note_gpu_written_copy(dst_end.copy.clone(), crate::texture::Written::Region { sub: dst_end.sub, rect: region });
         crate::texture::host_write_listed(list, dst.resource);
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
+        to_location.footprint.offset = u64::from(dst_end.sub);
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
         {
@@ -2003,7 +2075,14 @@ fn read_back(
         return Err("not a texture subresource into a placed footprint");
     }
     let host = crate::host::host().ok_or("no host")?;
-    let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    // VIREON: the source's host copy and its index there
+    // ([`crate::resource::endpoint`]): the footprint asked of D3D12 and the
+    // copy are of that subresource, not of the title's index.
+    let source = crate::resource::endpoint_grown(src.resource, src.footprint.offset as u32).map_err(|why| {
+        crate::resource::endpoint_left_out(src.resource, src.footprint.offset as u32, why, "read back source");
+        "the source subresource has no place in its host copy"
+    })?;
+    let texture = &source.copy.texture;
     // SAFETY: the title supplies either no box or six coordinates in the D3D12 layout.
     let extent = if let Some(&[left, top, front, right, bottom, back]) = unsafe { source_box.as_ref() } {
         if right <= left || bottom <= top || back <= front { return Ok(()); }
@@ -2013,7 +2092,7 @@ fn read_back(
         // the destination footprint. The device also knows the plane's extent.
         let mut layout = windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0;
-        let sub = src.footprint.offset as u32;
+        let sub = source.sub;
         // SAFETY: a live source texture and output space for one footprint.
         let desc = unsafe { texture.GetDesc() };
         unsafe { host.device.GetCopyableFootprints(&desc, sub, 1, 0, Some(&mut layout), None, None, Some(&mut total)) };
@@ -2036,6 +2115,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(source.sub);
     let mut to = dst;
     to.resource = buffer.resource().as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -2084,10 +2164,8 @@ extern "system" fn resolve(
     with_state(this, |_, state| state.wrote());
     #[cfg(windows)]
     if let Some(list) = host_list(this)
-        && let (Some(to), Some(from)) = (
-            crate::resource::host_resource(dst),
-            crate::resource::host_resource(src),
-        )
+        && crate::resource::host_resource(dst).is_some()
+        && crate::resource::host_resource(src).is_some()
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D12::{
@@ -2100,44 +2178,58 @@ extern "system" fn resolve(
         if unlike(dst, src) {
             return;
         }
+        // VIREON: both sides' host copies and indices, once
+        // ([`crate::resource::endpoint`]); the resolve names those indices,
+        // and the levels' own sizes decide whether it is clipped. (The
+        // title's indices and level 0's sizes were used before.)
+        let (to_end, from_end) = match (crate::resource::endpoint_grown(dst, dst_sub), crate::resource::endpoint_grown(src, src_sub)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                if let Err(why) = a {
+                    crate::resource::endpoint_left_out(dst, dst_sub, why, "resolve destination");
+                }
+                if let Err(why) = b {
+                    crate::resource::endpoint_left_out(src, src_sub, why, "resolve source");
+                }
+                list.note_gpu_written(dst, crate::texture::Written::Unresolved);
+                return;
+            }
+        };
+        let (to, from) = (&to_end.copy.texture, &from_end.copy.texture);
         // Depth textures shaders also write: what they wrote, first.
         list.twin_use(dst, false, true);
         list.twin_use(src, false, false);
         // As for a copy (`crate::tiles`).
-        crate::texture::card_writes(list, dst, to, Some(dst_sub));
+        crate::texture::card_writes(list, dst, to, Some(to_end.level));
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
-        list.note_gpu_written(
-            dst,
-            crate::resource::host_target(dst, dst_sub)
-                .map_or(crate::texture::Written::Unresolved, |(_, sub)| crate::texture::Written::Region { sub, rect: None }),
-        );
+        list.note_gpu_written_copy(to_end.copy.clone(), crate::texture::Written::Region { sub: to_end.sub, rect: None });
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
-            let (a, b) = (to.GetDesc(), from.GetDesc());
+            let a = to.GetDesc();
             let format = if crate::resource::stands_in(dst) { a.Format } else { DXGI_FORMAT(format as i32) };
-            if (a.Width, a.Height) == (b.Width, b.Height) {
+            if to_end.extent == from_end.extent {
                 list.list
-                    .ResolveSubresource(to, dst_sub, from, src_sub, format);
+                    .ResolveSubresource(to, to_end.sub, from, from_end.sub, format);
             } else if let Ok(list1) = list.list.cast::<ID3D12GraphicsCommandList1>() {
                 // The console clips a larger source to the destination.
                 let rect = RECT {
                     left: 0,
                     top: 0,
-                    right: a.Width.min(b.Width) as i32,
-                    bottom: a.Height.min(b.Height) as i32,
+                    right: to_end.extent.0.min(from_end.extent.0) as i32,
+                    bottom: to_end.extent.1.min(from_end.extent.1) as i32,
                 };
                 list1.ResolveSubresourceRegion(
                     to,
-                    dst_sub,
+                    to_end.sub,
                     0,
                     0,
                     from,
-                    src_sub,
+                    from_end.sub,
                     Some(&rect),
                     format,
                     D3D12_RESOLVE_MODE_AVERAGE,

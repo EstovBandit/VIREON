@@ -2632,6 +2632,9 @@ struct PreludePlan {
     to_copy: Vec<D3D12_RESOURCE_BARRIER>,
     barriers: Vec<D3D12_RESOURCE_BARRIER>,
     uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    /// Zeros into new levels of host copies made without memory, before
+    /// the list's card writes into them (VIREON).
+    zeros: Vec<crate::texture::ZeroLevels>,
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
     _aliased: Vec<std::sync::Arc<crate::resource::HostTexture>>,
     submission: u64,
@@ -4870,6 +4873,10 @@ struct Deferred {
     /// host copy once more when the list is submitted, after its own uploads
     /// are decided ([`HostList::note_gpu_written`]).
     copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, crate::texture::Recorded)>,
+    /// The levels of host copies made without memory that the card writes
+    /// (VIREON, `crate::texture::card_writes`): given tiles, and the new ones
+    /// zeros on the prelude, at submission, in submission order.
+    card_levels: Vec<(crate::resource::OnDemand, u32, u64)>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -4974,6 +4981,7 @@ impl Deferred {
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.copied_into.clear();
+        self.card_levels.clear();
         self.upload_bytes = 0;
         self.kept.clear();
         self.bound.clear();
@@ -12353,13 +12361,21 @@ impl HostList {
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
         let detiles = self.deferred().detiles.clone();
+        // Levels on demand, in submission order (VIREON): tiles for the
+        // levels this list's card writes go into, and zeros on its prelude
+        // for those that had none.
+        let card_levels = std::mem::take(&mut self.deferred().card_levels);
+        let zeros: Vec<crate::texture::ZeroLevels> = card_levels
+            .iter()
+            .filter_map(|(on_demand, levels, memory)| crate::texture::card_written_at_submission(on_demand, *levels, *memory))
+            .collect();
         let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
         let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
         let aliased_prelude = {
             let tracker = self.alias_tracker.lock().unwrap_or_else(|e| e.into_inner());
             crate::alias_rt::resolve_prelude(&tracker)
         };
-        if twins.is_empty() && uploads.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() {
+        if twins.is_empty() && uploads.is_empty() && zeros.is_empty() && states.is_empty() && detiles.is_empty() && aliased_prelude.is_empty() {
             return None;
         }
         // The copies (depth texture, twin, whether into the twin); the
@@ -12385,7 +12401,7 @@ impl HostList {
         let mut to_copy = Vec::new();
         let mut barriers = Vec::new();
         let mut aliasing = Vec::new();
-        if syncs.is_empty() && uploads.is_empty() {
+        if syncs.is_empty() && uploads.is_empty() && zeros.is_empty() {
             barriers.extend(states.values().filter_map(|(first, last, copy)| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 (real != *first)
@@ -12450,6 +12466,20 @@ impl HostList {
                 }
                 copying.insert(key, COPY_DEST);
             }
+            // The zeros: as the uploads, each host copy to the copy
+            // destination state, and from there to the list's first.
+            for zero in &zeros {
+                let copy = &zero.copy;
+                let key = std::sync::Arc::as_ptr(copy) as usize;
+                let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+                if real != COPY_DEST {
+                    to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                    }
+                }
+                copying.insert(key, COPY_DEST);
+            }
             barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
                 let real = copy.state.swap(*last, Ordering::Relaxed);
                 let real = copying.get(key).copied().unwrap_or(real);
@@ -12460,7 +12490,7 @@ impl HostList {
         for copy in &aliased_prelude {
             aliasing.push(crate::alias_rt::aliasing_barrier(&copy.texture));
         }
-        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && detiles.is_empty() && aliasing.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() && zeros.is_empty() && detiles.is_empty() && aliasing.is_empty() {
             return None;
         }
         Some(PreludePlan {
@@ -12469,6 +12499,7 @@ impl HostList {
             to_copy,
             barriers,
             uploads,
+            zeros,
             detiles,
             _aliased: aliased_prelude,
             submission,
@@ -12504,6 +12535,11 @@ impl HostList {
                 }
                 for (depth, twin, colour) in &plan.syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                // New levels' zeros first: an upload in this prelude, then
+                // the list's own writes, go over them.
+                for zero in &plan.zeros {
+                    zero.record(list);
                 }
                 // Buffers only: detile before any prelude texture copy reads them.
                 for (upload, _) in &plan.uploads {
@@ -13328,6 +13364,16 @@ impl HostList {
         let Some(copy) = crate::resource::made_copy(resource) else {
             return;
         };
+        self.note_gpu_written_copy(copy, written);
+    }
+
+    /// [`HostList::note_gpu_written`] into the host copy an endpoint was
+    /// translated to (VIREON: the generation the list's copy names, also if
+    /// the title texture's host copy was replaced since).
+    pub(crate) fn note_gpu_written_copy(&self, copy: std::sync::Arc<crate::resource::HostTexture>, written: crate::texture::Written) {
+        if !crate::texture::keep_gpu_written() {
+            return;
+        }
         let recorded = copy.gpu_written.record(written);
         if recorded == crate::texture::Recorded::default() {
             return;
@@ -13364,6 +13410,12 @@ impl HostList {
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
         self.deferred().copies.push(Step::Texture(staging));
+    }
+
+    /// A copy or resolve recorded into `levels` of a host copy made without
+    /// memory ([`crate::texture::card_writes`]).
+    pub(crate) fn defer_card_levels(&self, on_demand: crate::resource::OnDemand, levels: u32, memory: u64) {
+        self.deferred().card_levels.push((on_demand, levels, memory));
     }
 
     /// The list's copies of a title texture read what the card detiles
