@@ -566,14 +566,17 @@ pub(crate) fn card_stats() -> [u64; 10] {
 /// (`Shadow::copy_stale`); pages walked; bytes copied by it; nanoseconds of whole copies of memory
 /// not write-watched; their bytes; page write records walked. Says whether the 45-60 us a range
 /// that the 2026-12-01 logs show goes to asking, to the page walk, or to the bytes.
-static UPDATE_SPLIT: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+/// VIREON, later: nanoseconds waiting for `copy_lock` in the stale-page copy;
+/// parts of a long copy put on the helpers' queue from inside a pass
+/// ([`nested_split`]).
+static UPDATE_SPLIT: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 
 fn note_update_split(i: usize, n: u64) {
     UPDATE_SPLIT[i].fetch_add(n, Ordering::Relaxed);
 }
 
 /// Takes [`UPDATE_SPLIT`] for the frame line.
-pub(crate) fn take_update_split() -> [u64; 7] {
+pub(crate) fn take_update_split() -> [u64; 9] {
     std::array::from_fn(|i| UPDATE_SPLIT[i].swap(0, Ordering::Relaxed))
 }
 
@@ -2858,6 +2861,50 @@ fn workers() -> &'static Workers {
         }
     });
     workers
+}
+
+/// `VICTORY_NESTED_SPLIT=1` (VIREON; off by default): a long copy's split
+/// made inside a parallel pass goes to the helpers' queue
+/// ([`Shadow::take_all`]) instead of running inline on the thread that met
+/// it.
+pub(crate) fn nested_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NESTED_SPLIT").is_some_and(|v| v == "1"))
+}
+
+/// Whether a scoped pass ([`wide_each_scoped`]) is running: a nested one
+/// would run inline.
+fn in_scoped_pass() -> bool {
+    workers().queue.lock().unwrap_or_else(|e| e.into_inner()).scoped.is_some()
+}
+
+/// Runs `job(0)` .. `job(n - 1)` on the helpers' queue and on this thread,
+/// and returns once every one is done.
+fn run_queued(n: usize, job: &(dyn Fn(usize) + Sync)) {
+    // SAFETY: the jobs borrow `job`; `Beside`'s drop below returns only once
+    // every queued job has run (this thread takes jobs off the queue too),
+    // so the borrow outlives them.
+    let job: &'static (dyn Fn(usize) + Sync) = unsafe { std::mem::transmute::<&(dyn Fn(usize) + Sync), &'static (dyn Fn(usize) + Sync)>(job) };
+    let jobs: Vec<Job> = (0..n).map(|i| Box::new(move || job(i)) as Job).collect();
+    drop(Beside(Some(queued(jobs, 1))));
+}
+
+/// `parts` (from, to, known) as jobs: consecutive parts together until a
+/// job is at least `least` bytes long; a part is never cut.
+fn part_jobs(parts: &[(usize, usize, bool)], least: usize) -> Vec<std::ops::Range<usize>> {
+    let mut jobs = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, p) in parts.iter().enumerate() {
+        bytes += p.1 - p.0;
+        if bytes >= least {
+            jobs.push(start..i + 1);
+            (start, bytes) = (i + 1, 0);
+        }
+    }
+    if start < parts.len() {
+        jobs.push(start..parts.len());
+    }
+    jobs
 }
 
 /// Runs `jobs` on the kept threads and on this one, and returns when all
@@ -7451,7 +7498,9 @@ impl Shadow {
     /// [`Shadow::copy_stale`], untimed.
     fn copy_stale_timed(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
         let base = self.start as usize / PAGE;
+        let waiting = std::time::Instant::now();
         let _lock = self.copy_lock.lock().unwrap_or_else(|e| e.into_inner());
+        note_update_split(7, waiting.elapsed().as_nanos() as u64);
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -7586,11 +7635,26 @@ impl Shadow {
                 at = next;
             }
         }
-        wide_each_scoped(parts.len(), 1, &|lo, hi| {
-            for &(from, to, known) in &parts[lo..hi] {
+        // Small parts go together, a job at least `PART` long ([`part_jobs`]).
+        let jobs = part_jobs(&parts, PART);
+        let job = |j: usize| {
+            for &(from, to, known) in &parts[jobs[j].clone()] {
                 self.take(from, to, known);
             }
-        });
+        };
+        // Inside a parallel pass a scoped split runs inline on this thread
+        // while the others may have nothing left; with [`nested_split`] the
+        // jobs go to the helpers' queue instead, this thread taking them
+        // too and waiting for the last. The copy's lock stays with this
+        // thread, as for a split outside a pass (the helpers only copy
+        // bytes of parts that lie apart), and the caller stamps the pages
+        // only once every job is done.
+        if nested_split() && in_scoped_pass() && jobs.len() > 1 {
+            note_update_split(8, jobs.len() as u64);
+            run_queued(jobs.len(), &job);
+        } else {
+            wide_each_scoped(jobs.len(), 1, &|lo, hi| (lo..hi).for_each(job));
+        }
         bytes
     }
 
@@ -11641,5 +11705,42 @@ mod overlapping_tests {
         for_each_overlapping(u64::MAX - 1, 4096, |_| seen += 1);
         assert_eq!(seen, 0);
         assert!(peek_overlapping(u64::MAX - 1, 4096).is_empty());
+    }
+}
+
+/// VIREON: a long copy's parts as jobs for the helpers.
+#[cfg(test)]
+mod part_jobs_tests {
+    use super::part_jobs;
+
+    /// Parts of 256 KiB are a job each; small ones go together until a job reaches the
+    /// least, and no part is cut or left out.
+    #[test]
+    fn small_parts_go_together_and_none_is_lost() {
+        const K: usize = 1 << 10;
+        let mut parts = vec![(0, 256 * K, false), (256 * K, 512 * K, false)];
+        // Then 100 runs of 4 KiB, 8 KiB apart, and a tail of 16 KiB.
+        for i in 0..100 {
+            let at = 1024 * K + i * 8 * K;
+            parts.push((at, at + 4 * K, true));
+        }
+        parts.push((4096 * K, 4112 * K, false));
+        let jobs = part_jobs(&parts, 256 * K);
+        assert_eq!(jobs[0], 0..1);
+        assert_eq!(jobs[1], 1..2);
+        // Every part in exactly one job, in order.
+        let flat: Vec<usize> = jobs.iter().flat_map(|r| r.clone()).collect();
+        assert_eq!(flat, (0..parts.len()).collect::<Vec<_>>());
+        // 400 KiB of small parts and the tail: two jobs, the first of 256 KiB.
+        assert_eq!(jobs.len(), 4);
+        let bytes = |r: &std::ops::Range<usize>| parts[r.clone()].iter().map(|p| p.1 - p.0).sum::<usize>();
+        assert_eq!(bytes(&jobs[2]), 256 * K);
+        assert_eq!(bytes(&jobs[3]), 100 * 4 * K + 16 * K - 256 * K);
+    }
+
+    #[test]
+    fn no_parts_no_jobs() {
+        assert!(part_jobs(&[], 1).is_empty());
+        assert_eq!(part_jobs(&[(0, 10, false)], 1 << 20), vec![0..1]);
     }
 }

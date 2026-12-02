@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -13794,6 +13794,9 @@ fn refresh_split_line(frames: f64) {
     if let Some(line) = crate::watch::asking_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = passes_line(frames) {
+        tracing::info!("{line}");
+    }
     if v.iter().all(|&n| n == 0) {
         return;
     }
@@ -13808,10 +13811,14 @@ fn refresh_split_line(frames: f64) {
     );
     tracing::info!(
         "host copies' updates per frame, inside (VIREON; all refreshes, threads' sum): asking the write watch {:.2} ms; \
-         walking and copying stale pages {:.2} ms over {:.0} pages ({:.0} write records), {:.1} MB copied; \
+         walking and copying stale pages {:.2} ms ({:.2} of it waiting for the copy's lock, {:.2} holding it; {:.0} parts \
+         put on the helpers' queue from inside a pass) over {:.0} pages ({:.0} write records), {:.1} MB copied; \
          whole copies of memory not write-watched {:.2} ms, {:.1} MB",
         ms(u[0]),
         ms(u[1]),
+        ms(u[7]),
+        ms(u[1].saturating_sub(u[7])),
+        per(u[8]),
         per(u[2]),
         per(u[6]),
         per(u[3]) / 1048576.0,
@@ -14167,6 +14174,108 @@ static CARD_PHASE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomi
 /// passes (VIREON): the part of the wait one thread spent alone on one
 /// refresh, which ordering cannot shorten and only splitting it would.
 static REFRESH_SPLIT: [std::sync::atomic::AtomicU64; 9] = [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+
+/// The parallel refresh passes taken apart (VIREON), since the frame line:
+/// passes, their wall time, their queue delay (from the pass's start to the
+/// last of its threads taking its first job: what waking the helpers cost),
+/// the longest buffer update and the longest texture refresh of each (summed
+/// over passes), and the jobs; for `Batch::flush` and `refresh_front_spans`
+/// alike.
+static PASSES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Per thread that ran refresh jobs (the submitting thread and the kept
+/// helpers, by the order they first ran one; the 33rd and later share the
+/// last place): nanoseconds busy in them since the frame line.
+static WORKER_BUSY: [AtomicU64; 33] = [const { AtomicU64::new(0) }; 33];
+
+fn worker_slot() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SLOT: usize = NEXT.fetch_add(1, Ordering::Relaxed).min(32);
+    }
+    SLOT.with(|s| *s)
+}
+
+/// One parallel pass's meter ([`PASSES`]).
+struct PassMeter {
+    wall: std::time::Instant,
+    /// Per worker slot: when (ns after `wall`) it took its first job; u64::MAX none.
+    first: [AtomicU64; 33],
+    longest_buffer: AtomicU64,
+    longest_texture: AtomicU64,
+    jobs: AtomicU64,
+}
+
+impl PassMeter {
+    fn new() -> PassMeter {
+        PassMeter {
+            wall: std::time::Instant::now(),
+            first: [const { AtomicU64::new(u64::MAX) }; 33],
+            longest_buffer: AtomicU64::new(0),
+            longest_texture: AtomicU64::new(0),
+            jobs: AtomicU64::new(0),
+        }
+    }
+
+    /// A job begins on this thread: its start.
+    fn begin(&self) -> std::time::Instant {
+        let now = std::time::Instant::now();
+        self.first[worker_slot()].fetch_min((now - self.wall).as_nanos() as u64, Ordering::Relaxed);
+        now
+    }
+
+    fn done(&self, started: std::time::Instant, texture: bool) {
+        let ns = started.elapsed().as_nanos() as u64;
+        WORKER_BUSY[worker_slot()].fetch_add(ns, Ordering::Relaxed);
+        self.jobs.fetch_add(1, Ordering::Relaxed);
+        if texture { &self.longest_texture } else { &self.longest_buffer }.fetch_max(ns, Ordering::Relaxed);
+    }
+
+    fn finish(self) {
+        let delay = self.first.iter().map(|f| f.load(Ordering::Relaxed)).filter(|&f| f != u64::MAX).max().unwrap_or(0);
+        for (i, v) in [
+            1,
+            self.wall.elapsed().as_nanos() as u64,
+            delay,
+            self.longest_buffer.into_inner(),
+            self.longest_texture.into_inner(),
+            self.jobs.into_inner(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            PASSES[i].fetch_add(v, Ordering::Relaxed);
+        }
+    }
+}
+
+/// [`PASSES`] and [`WORKER_BUSY`] per frame, for the frame line.
+fn passes_line(frames: f64) -> Option<String> {
+    let p: [u64; 6] = std::array::from_fn(|i| PASSES[i].swap(0, Ordering::Relaxed));
+    let busy: Vec<u64> = WORKER_BUSY.iter().map(|b| b.swap(0, Ordering::Relaxed)).filter(|&b| b > 0).collect();
+    if p[0] == 0 {
+        return None;
+    }
+    let ms = |ns: u64| ns as f64 / 1e6 / frames;
+    let mut sorted = busy.clone();
+    sorted.sort_unstable();
+    Some(format!(
+        "parallel refresh passes per frame (VIREON; VICTORY_WIDE_THREADS, VICTORY_NESTED_SPLIT={}): {:.1} passes, {:.2} ms wall, \
+         {:.2} ms waking threads (the last one's first job), {:.2} ms the longest buffer update of each, {:.2} ms the longest \
+         texture refresh of each, {:.0} jobs; {} threads busy {:.2} ms the least, {:.2} the median, {:.2} the most",
+        if crate::shadow::nested_split() { "1" } else { "0" },
+        p[0] as f64 / frames,
+        ms(p[1]),
+        ms(p[2]),
+        ms(p[3]),
+        ms(p[4]),
+        p[5] as f64 / frames,
+        sorted.len(),
+        ms(sorted.first().copied().unwrap_or(0)),
+        ms(sorted.get(sorted.len() / 2).copied().unwrap_or(0)),
+        ms(sorted.last().copied().unwrap_or(0)),
+    ))
+}
 
 /// Whether a parallel pass of refreshes takes the longest ones first
 /// (VIREON; on by default, `VICTORY_LONGEST_FIRST=0`: in the order of the
@@ -15117,24 +15226,30 @@ impl Batch {
         let spans = &self.spans;
         let span_chunks = dirty.len().div_ceil(chunk);
         let wall = std::time::Instant::now();
+        let meter = PassMeter::new();
         crate::shadow::wide_each_scoped(due.len() + span_chunks, 1, &|lo, hi| {
             for job in lo..hi {
                 // The textures first: they are the longer pieces (one per claim).
                 let Some(ci) = job.checked_sub(due.len()) else {
-                    let texturing = std::time::Instant::now();
+                    let texturing = meter.begin();
                     refresh_due(&due[job]);
                     REFRESH_SPLIT[5].fetch_add(texturing.elapsed().as_nanos() as u64, Ordering::Relaxed);
                     REFRESH_SPLIT[6].fetch_add(1, Ordering::Relaxed);
+                    meter.done(texturing, true);
                     continue;
                 };
                 let start = ci * chunk;
                 let end = (start + chunk).min(dirty.len());
                 for &(idx, from, to) in &dirty[start..end] {
+                    let one = meter.begin();
                     Self::update(&spans[idx].0, from, to);
+                    meter.done(one, false);
                 }
             }
         });
         REFRESH_SPLIT[7].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        REFRESH_SPLIT[8].fetch_add(meter.longest_buffer.load(Ordering::Relaxed), Ordering::Relaxed);
+        meter.finish();
         FRONT[2].fetch_add(lap.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if ahead {
             crate::watch::ask_ahead_done();
@@ -15403,7 +15518,7 @@ impl Batch {
                 let ahead_snap = &self.ahead_snap;
                 let grain = if check_noop { MANY_CHUNK } else { crate::shadow::wide_chunk() };
                 let wall = std::time::Instant::now();
-                let longest = std::sync::atomic::AtomicU64::new(0);
+                let meter = PassMeter::new();
                 crate::shadow::wide_each_scoped(self.refreshes.len(), grain, &|lo, hi| {
                     let mut noops = 0u64;
                     for (shadow, from, to) in &self.refreshes[lo..hi] {
@@ -15416,16 +15531,17 @@ impl Batch {
                                 continue;
                             }
                         }
-                        let one = std::time::Instant::now();
+                        let one = meter.begin();
                         Self::update(shadow, *from, *to);
-                        longest.fetch_max(one.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                        meter.done(one, false);
                     }
                     if noops > 0 {
                         FLUSHES[2].fetch_add(noops, Ordering::Relaxed);
                     }
                 });
                 REFRESH_SPLIT[7].fetch_add(wall.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                REFRESH_SPLIT[8].fetch_add(longest.into_inner(), Ordering::Relaxed);
+                REFRESH_SPLIT[8].fetch_add(meter.longest_buffer.load(Ordering::Relaxed), Ordering::Relaxed);
+                meter.finish();
                 self.refreshes.clear();
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
