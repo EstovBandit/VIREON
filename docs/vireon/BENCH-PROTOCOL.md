@@ -1,5 +1,9 @@
 # Frame-time protocol: RTX 3080 10 GB, toward 16.67 ms
 
+> **Updated 2026-12-03:** `REVIEW-2026-12-03.md` section 6 has the current commands: Series S picture pinned,
+> warm and streaming routes, a graphics reference set (`-Reference`), the memory on the critical path
+> (`mem_crit_ms`, target under 1 ms at p95), setups listed and matched, spikes matched with their sources.
+>
 > **Updated 2026-12-02:** the measurement, the summary's rules, the default variants and the
 > commands are now those of `REVIEW-2026-12-02.md` (sections 1, 7 and 8). The control is named
 > in `set.json`; crashed and CSV-less trials are reported and never counted; GPU frames count
