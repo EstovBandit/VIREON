@@ -497,23 +497,25 @@ struct Ledger {
     slots: Vec<Option<Entry>>,
     /// The places taken, in no order.
     live: Vec<u32>,
-    next: u32,
+    /// The places free (VIREON: any of them, not only the ring's next; with
+    /// the next only, one pair held long, a list left open or one sent much
+    /// later, stopped every new pair once the ring came round to it: 1.3
+    /// million dropped in a gameplay run, and its frames read as untimed).
+    free: Vec<u32>,
 }
 
 impl Ledger {
     fn new(pairs: u32) -> Ledger {
-        Ledger { slots: vec![None; pairs as usize], live: Vec::new(), next: 0 }
+        Ledger { slots: vec![None; pairs as usize], live: Vec::new(), free: (0..pairs).rev().collect() }
     }
 
-    /// A place for a pair of `kind`, recorded in `frame`; none if the ring's
-    /// next place is still taken (counted dropped).
+    /// A place for a pair of `kind`, recorded in `frame`; none if every
+    /// place is taken (counted dropped).
     fn alloc(&mut self, kind: Kind, frame: u64, now: std::time::Instant) -> Option<u32> {
-        let pair = self.next;
-        if self.slots[pair as usize].is_some() {
+        let Some(pair) = self.free.pop() else {
             OUTCOMES[3].fetch_add(1, Relaxed);
             return None;
-        }
-        self.next = (self.next + 1) % self.slots.len() as u32;
+        };
         self.slots[pair as usize] = Some(Entry { kind, frame, recorded: now, fence: None });
         self.live.push(pair);
         Some(pair)
@@ -533,6 +535,7 @@ impl Ledger {
         if let Some(i) = self.live.iter().position(|&p| p == pair) {
             self.live.swap_remove(i);
         }
+        self.free.push(pair);
         Some(e)
     }
 
@@ -587,6 +590,7 @@ impl Ledger {
                 Some(row) => {
                     self.slots[pair as usize] = None;
                     self.live.swap_remove(i);
+                    self.free.push(pair);
                     out.push((pair, row));
                 }
                 None => i += 1,
@@ -598,6 +602,7 @@ impl Ledger {
     /// Every pair still out, as unfinished; the ring emptied.
     fn finish(&mut self) -> Vec<Row> {
         let live = std::mem::take(&mut self.live);
+        self.free.extend(live.iter().copied());
         live.into_iter()
             .filter_map(|pair| self.slots[pair as usize].take())
             .map(|e| {
@@ -787,6 +792,21 @@ mod tests {
         // A device lost reads every fence as u64::MAX: nothing is read as done.
         l.submitted(a, 2, 0);
         assert!(l.ready(u64::MAX, at(0), 1_000, |_| (1, 2)).is_empty());
+    }
+
+    /// One pair held long (a list left open, or sent much later) does not stop the others:
+    /// any free place is taken, wherever the ring is.
+    #[test]
+    fn one_pair_held_long_does_not_stop_the_others() {
+        let mut l = Ledger::new(4);
+        let held = l.alloc(Kind::Lists, 0, at(0)).unwrap();
+        for round in 0..100u64 {
+            let p = l.alloc(Kind::Lists, round, at(0)).expect("a free place");
+            assert_ne!(p, held);
+            l.submitted(p, round + 1, round);
+            assert_eq!(l.ready(round + 1, at(0), 1_000, |_| (1, 2)).len(), 1, "round {round}");
+        }
+        assert!(l.slots[held as usize].is_some(), "the held pair is still out");
     }
 
     #[test]

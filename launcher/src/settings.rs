@@ -352,6 +352,52 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; draw.rs audit_indirect, indirect/merge.rs",
     },
     Experiment {
+        id: "gpu_profile",
+        title: "GPU profile: which passes take the card's time",
+        switches: &[("VICTORY_CARD_METER_PIPELINES", "1"), ("VICTORY_BARRIER_STATS", "1")],
+        risk: Risk::Diagnostic,
+        what: "Times the card pipeline by pipeline inside the game's lists, and counts the barriers the layer \
+               records, with how many full GPU drains the game's UAV barriers cost and how many are provably \
+               unneeded. The 2026-12-02 gameplay log was limited by the card (22 to 42 ms of the game's lists \
+               a frame at 540p, the queue never empty): this names the passes to make faster. Two more \
+               timestamps per pipeline change: for one measuring run.",
+        source: "VIREON; cardmeter.rs begin_named, barstat.rs",
+    },
+    Experiment {
+        id: "nested_split",
+        title: "Split the biggest buffer copy across threads",
+        switches: &[("VICTORY_NESTED_SPLIT", "1")],
+        risk: Risk::Medium,
+        what: "The largest single copy of each refresh (the game's 174 MB heap) is cut into parts that the \
+               helper threads copy together, instead of one thread doing it while the others wait. In the \
+               2026-12-02 log the submitting thread waited 4.3 ms a frame for that one copy. New in VIREON: \
+               tested on its own, not yet in the game.",
+        source: "VIREON; shadow.rs nested_split, part_jobs",
+    },
+    Experiment {
+        id: "card_buffers_more",
+        title: "More buffer copies in video memory (2.5 GB)",
+        switches: &[("VICTORY_CARD_BUFFERS_MB", "2560")],
+        risk: Risk::Medium,
+        what: "Buffer copies may take 2.5 GB of video memory instead of about 1.6 GB (18 % of the budget). In \
+               the 2026-12-02 log 1.7 GB of the game's 4.8 GB of copies were in video memory and the rest were \
+               read by the card across PCIe (about 25 GB/s against 760), with the card the bottleneck. Takes \
+               room from textures (8.5 of 9 GB in use): if textures go blurry or blank, or the game stutters \
+               as memory pages, turn it off.",
+        source: "shadow.rs default_card_limits_mb, VICTORY_CARD_BUFFERS_MB",
+    },
+    Experiment {
+        id: "narrow_barriers",
+        title: "Narrow GPU barriers",
+        switches: &[("VICTORY_NARROW_BARRIERS", "1")],
+        risk: Risk::Medium,
+        what: "The game's buffer barriers wait only for the buffers they name, and transitions of read-only \
+               buffers are skipped, instead of a full GPU drain each time. Fewer stalls on the card if the \
+               game issues many such barriers (the GPU profile above counts them); if surfaces flicker or \
+               geometry breaks, turn it off.",
+        source: "upstream VICTORY_NARROW_BARRIERS (host/place.rs); the F1 menu's NARROW GPU BARRIERS",
+    },
+    Experiment {
         id: "fetch_check",
         title: "Check copy-backs for torn reads",
         switches: &[("VICTORY_FETCH_CHECK", "1")],
