@@ -3,9 +3,24 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::Instant;
 
+/// The writer of the run's per-present CSV: one a process, kept here so
+/// [`finish`] can flush it at a clean exit or a device loss (the presenter
+/// that writes it is never dropped then).
+static OUT: std::sync::Mutex<Option<BufWriter<File>>> = std::sync::Mutex::new(None);
+
+/// Flushes the per-present CSV (VIREON).
+pub(crate) fn finish() {
+    if let Some(out) = OUT.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = out.flush();
+    }
+}
+
 pub(super) struct FrameLog {
-    file: BufWriter<File>,
     start: Instant,
+    /// The wall clock at `start`, in ms since 1970: with it each row has
+    /// its wall time, so the summary can take the log's lines (the CPU's
+    /// split, per second) over the same route as the frames.
+    unix_start_ms: f64,
     last: Instant,
     drawn: u64,
     frame: u64,
@@ -25,10 +40,15 @@ impl FrameLog {
     fn create(path: &Path, now: Instant, drawn: u64) -> io::Result<Self> {
         let mut file = BufWriter::new(File::create_new(path)?);
         // `title_frame`: the title's presents so far (`crate::queue::presented`), which
-        // `VICTORY_GPU_CSV`'s rows name their lists by (VIREON).
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws,title_frame")?;
+        // `VICTORY_GPU_CSV`'s rows name their lists by (VIREON). `unix_ms`: the wall
+        // clock, which the log's lines are stamped with.
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms")?;
+        *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
+        let unix_start_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0.0, |d| d.as_secs_f64() * 1000.0);
         Ok(Self {
-            file,
+            unix_start_ms,
             start: now,
             last: now,
             drawn,
@@ -40,15 +60,20 @@ impl FrameLog {
         self.frame += 1;
         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
+        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(file) = out.as_mut() else {
+            return Err(io::Error::other("the frame CSV was closed"));
+        };
         writeln!(
-            self.file,
-            "{},{elapsed:.3},{ms:.3},{},{}",
+            file,
+            "{},{elapsed:.3},{ms:.3},{},{},{:.0}",
             self.frame,
             drawn.saturating_sub(self.drawn),
-            crate::queue::presented()
+            crate::queue::presented(),
+            self.unix_start_ms + elapsed
         )?;
         if self.frame.is_multiple_of(16) {
-            self.file.flush()?;
+            file.flush()?;
         }
         self.last = now;
         self.drawn = drawn;
@@ -69,12 +94,18 @@ mod tests {
         let mut log = FrameLog::create(&path, start, 10).unwrap();
         log.present(start + Duration::from_millis(12), 14).unwrap();
         log.present(start + Duration::from_millis(27), 19).unwrap();
-        drop(log);
+        let unix = log.unix_start_ms;
+        let _ = log;
+        finish();
         assert!(FrameLog::create(&path, start, 10).is_err());
         let csv = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             csv,
-            "frame,elapsed_ms,frame_ms,draws,title_frame\n1,12.000,12.000,4,0\n2,27.000,15.000,5,0\n"
+            format!(
+                "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms\n1,12.000,12.000,4,0,{:.0}\n2,27.000,15.000,5,0,{:.0}\n",
+                unix + 12.0,
+                unix + 27.0
+            )
         );
     }
 }

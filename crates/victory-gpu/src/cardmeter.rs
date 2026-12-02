@@ -19,6 +19,17 @@
 //! line's card figures are of the frames of a moment ago: right for the
 //! usual frame, not for placing one long frame.
 //!
+//! VIREON: a pair belongs to the submission that carried its list. When the
+//! list is sent, the pair learns that submission's value on the host's
+//! fence and the frame it went in ([`submitted`]); it is read once that
+//! value has completed (asked without waiting), not after a fixed time. A
+//! pair whose list was reset unsent, or never sent within [`STALE`], is
+//! counted unsubmitted; one whose submission completed without both stamps
+//! written is incomplete; one the ring had no room for is dropped; and the
+//! ones still out when the run ends are unfinished ([`finish`]). Each is a
+//! row of `VICTORY_GPU_CSV` with its status, so the summary can tell a frame
+//! all of whose lists were timed from one that only looks so.
+//!
 //! On by default in every build, diagnostics or not (it is the card's time by kind of list that
 //! `VICTORY_GPU_TIMING` cannot give without changing the frame); `VICTORY_CARD_METER=0` turns it off. Two
 //! queries and a resolve a list. The frame-rate line is followed by the
@@ -31,7 +42,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 /// What a timed list is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
     /// Ours: changed bytes go up to copies in the card's memory and their
     /// pieces are hashed again (`Host::card_before`).
@@ -53,8 +64,6 @@ static TOTALS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// Pairs of timestamps in the ring.
 const PAIRS: u32 = 32768;
-/// A pair is read this long after it was recorded.
-const AFTER: std::time::Duration = std::time::Duration::from_millis(1000);
 
 /// A pair being recorded: its place in the ring, or none.
 #[derive(Clone, Copy)]
@@ -78,10 +87,8 @@ struct Meter {
     mapped: usize,
     /// Ticks a second of the queue's clock.
     frequency: u64,
-    next: u32,
-    /// Pairs recorded and not read yet: place, kind, when recorded, and the
-    /// frame being prepared when recorded (`crate::queue::frame_count`).
-    pending: std::collections::VecDeque<(u32, Kind, std::time::Instant, u64)>,
+    /// Where every pair stands ([`Ledger`]).
+    ledger: Ledger,
     /// What the list of a pair mostly is ([`end_named`]), by place, until
     /// the pair is read.
     names: std::collections::HashMap<u32, String>,
@@ -92,10 +99,6 @@ struct Meter {
     by_pipeline: std::collections::HashMap<String, (u64, u64)>,
     /// Frames since the last table.
     frames: u64,
-    /// What each place held when it was last read: a place the card has
-    /// not written since (its list never ran) still holds that, and is
-    /// not counted again.
-    seen: Vec<(u64, u64)>,
 }
 
 // SAFETY: host objects (free-threaded) and a mapping only read, behind a lock.
@@ -155,13 +158,11 @@ fn make() -> Option<Meter> {
             back,
             mapped: mapped as usize,
             frequency,
-            next: 0,
-            pending: Default::default(),
+            ledger: Ledger::new(PAIRS),
             names: Default::default(),
             by_name: Default::default(),
             by_pipeline: Default::default(),
             frames: 0,
-            seen: vec![(0, 0); PAIRS as usize],
         })
     }
 }
@@ -175,10 +176,17 @@ pub(crate) fn line(frames: f64) {
     }
     let [sync_us, syncs, check_us, checks, lists_us, lists] = [0, 1, 2, 3, 4, 5].map(|i| TOTALS[i].swap(0, Relaxed));
     let ms = |us: u64| us as f64 / 1e3 / frames;
+    let o: [u64; 5] = std::array::from_fn(|i| OUTCOMES[i].load(Relaxed));
     tracing::info!(
-        "the card's time per frame by kind of list (card meter, read a second after the frames): {:.1} ms in the title's \
+        "the card's time per frame by kind of list (card meter, read once their submission completed; since the start \
+         {} pairs complete, {} incomplete, {} unsubmitted, {} dropped for want of room, {} unfinished): {:.1} ms in the title's \
          {:.0} lists and our present copies, {:.1} ms in {:.0} of our lists that bring the card's copies up to date, \
          {:.1} ms in {:.0} of our compare lists",
+        o[0],
+        o[1],
+        o[2],
+        o[3],
+        o[4],
         ms(lists_us),
         lists as f64 / frames,
         ms(sync_us),
@@ -197,16 +205,76 @@ pub(crate) fn begin(list: &ID3D12GraphicsCommandList, kind: Kind) -> Span {
     let Some(m) = meter.get_or_insert_with(make) else {
         return Span::NONE;
     };
-    // The ring must not come round to pairs that were not read yet.
-    if m.pending.len() as u32 >= PAIRS - 64 {
+    // The ring must not come round to pairs that were not read yet: no room
+    // is a dropped pair, counted.
+    let frame = crate::queue::frame_count();
+    let Some(pair) = m.ledger.alloc(kind, frame, std::time::Instant::now()) else {
+        // A row all the same: the frame lost a timed list, and must not read
+        // as one all of whose lists were timed.
+        drop(meter);
+        write_rows(&[Row { frame, kind, fence: None, us: None, status: Status::Dropped }]);
         return Span::NONE;
-    }
-    let pair = m.next;
-    m.next = (m.next + 1) % PAIRS;
-    m.pending.push_back((pair, kind, std::time::Instant::now(), crate::queue::frame_count()));
+    };
+    // Zeros where the card will put the pair: what is still zeros once its
+    // submission completed was never written (no stale stamps of the ring's
+    // last round read as a time).
+    // SAFETY: the pair's sixteen bytes of the mapped read-back buffer, which
+    // the card writes only when a list that was recorded after this runs.
+    unsafe { std::ptr::write_bytes((m.mapped as *mut u64).add(pair as usize * 2), 0, 2) };
     // SAFETY: an open list and our query heap.
     unsafe { list.EndQuery(&m.heap, D3D12_QUERY_TYPE_TIMESTAMP, pair * 2) };
+    if matches!(kind, Kind::Sync | Kind::Check) {
+        OWN.with_borrow_mut(|own| own.push(pair));
+    }
     Span(pair)
+}
+
+thread_local! {
+    /// Pairs of our own lists (sync, check) begun on this thread and not
+    /// sent yet: they go with the next submission this thread sends
+    /// ([`submitted_own`]).
+    static OWN: std::cell::RefCell<Vec<u32>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The lists of `pairs` (raw [`Span`]s; `u32::MAX` ones are none) were sent
+/// in the submission behind which the host's fence gets `fence`.
+pub(crate) fn submitted(pairs: impl IntoIterator<Item = u32>, fence: u64) {
+    if !on() {
+        return;
+    }
+    let frame = crate::queue::frame_count();
+    let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(Some(m)) = meter.as_mut() else {
+        return;
+    };
+    for pair in pairs.into_iter().filter(|&p| p != u32::MAX) {
+        m.ledger.submitted(pair, fence, frame);
+    }
+}
+
+/// This thread's own lists begun since its last submission went in the one
+/// behind which the host's fence gets `fence`.
+pub(crate) fn submitted_own(fence: u64) {
+    let pairs = OWN.with_borrow_mut(std::mem::take);
+    if !pairs.is_empty() {
+        submitted(pairs, fence);
+    }
+}
+
+/// The lists of `pairs` were reset without being sent: their pairs will
+/// never be written.
+pub(crate) fn unsubmitted(pairs: impl IntoIterator<Item = u32>) {
+    if !on() {
+        return;
+    }
+    let rows: Vec<Row> = {
+        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(m)) = meter.as_mut() else {
+            return;
+        };
+        pairs.into_iter().filter(|&p| p != u32::MAX).filter_map(|p| m.ledger.unsubmitted(p)).collect()
+    };
+    write_rows(&rows);
 }
 
 /// The list ends here: the pair's second timestamp, and both go to the
@@ -293,41 +361,250 @@ fn micros(begin: u64, end: u64, frequency: u64) -> u64 {
 }
 
 /// `VICTORY_GPU_CSV=<path>` (VIREON; unset: none): every timed list as
-/// `frame,kind,queue,gpu_us,complete`, the frame being the one prepared when
-/// the list was recorded (`crate::queue::frame_count`), the queue the one the
-/// meter's lists go to (the host's direct queue). A pair the card never wrote,
-/// or wrote out of order, is a row with `complete` 0 and no time, so an
-/// incomplete capture is counted apart instead of vanishing. The file is made
-/// new (never overwritten): one per run.
-fn gpu_csv(frame: u64, kind: Kind, us: Option<u64>) {
+/// `frame,kind,queue,fence,gpu_us,complete,status`: the frame its list was
+/// sent in (`crate::queue::frame_count`, or the one it was recorded in for a
+/// list never sent), its kind, the queue (the host's direct queue, which the
+/// meter's lists go to), its submission's value on the host's fence (empty
+/// if never sent), its time, `complete` 1 for a timed list, and its status:
+/// `complete`, `incomplete` (sent and completed without both stamps),
+/// `unsubmitted` (reset or left unsent), `unfinished` (still out when the run
+/// ended), `dropped` (no room in the ring: not timed). Rows are written outside the meter's lock, flushed at most once a
+/// second and at [`finish`]. The file is made new (never overwritten): one
+/// per run.
+static CSV: Mutex<Option<Option<Csv>>> = Mutex::new(None);
+
+struct Csv {
+    out: std::io::BufWriter<std::fs::File>,
+    flushed: std::time::Instant,
+}
+
+fn write_rows(rows: &[Row]) {
     use std::io::Write;
-    static FILE: Mutex<Option<Option<std::io::BufWriter<std::fs::File>>>> = Mutex::new(None);
-    let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
+    if rows.is_empty() {
+        return;
+    }
+    let mut file = CSV.lock().unwrap_or_else(|e| e.into_inner());
     let out = file.get_or_insert_with(|| {
         let path = std::env::var_os("VICTORY_GPU_CSV")?;
         let made = std::fs::File::create_new(&path).and_then(|f| {
             let mut w = std::io::BufWriter::new(f);
-            writeln!(w, "frame,kind,queue,gpu_us,complete")?;
+            writeln!(w, "{CSV_HEADER}")?;
             Ok(w)
         });
         made.inspect_err(|e| tracing::warn!(path = %std::path::Path::new(&path).display(), error = %e, "no GPU timing CSV"))
             .ok()
+            .map(|out| Csv { out, flushed: std::time::Instant::now() })
     });
-    let Some(w) = out else { return };
-    let kind = match kind {
-        Kind::Sync => "sync",
-        Kind::Check => "check",
-        Kind::Lists => "lists",
-        Kind::Pipeline => "pipeline",
-    };
-    let written = match us {
-        Some(us) => writeln!(w, "{frame},{kind},direct,{us},1"),
-        None => writeln!(w, "{frame},{kind},direct,,0"),
-    };
-    if written.is_err() {
+    let Some(csv) = out else { return };
+    let mut ok = rows.iter().all(|r| writeln!(csv.out, "{}", r.csv()).is_ok());
+    if ok && csv.flushed.elapsed() >= std::time::Duration::from_secs(1) {
+        ok = csv.out.flush().is_ok();
+        csv.flushed = std::time::Instant::now();
+    }
+    if !ok {
         *file = Some(None);
-    } else if frame.is_multiple_of(64) {
-        let _ = w.flush();
+    }
+}
+
+/// The run ends (a clean exit, or the device lost): the pairs still out are
+/// written as unfinished and the CSV is flushed. Safe to call more than once.
+pub fn finish() {
+    use std::io::Write;
+    let rows = {
+        let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
+        match meter.as_mut() {
+            Some(Some(m)) => m.ledger.finish(),
+            _ => Vec::new(),
+        }
+    };
+    write_rows(&rows);
+    if let Some(Some(csv)) = CSV.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        let _ = csv.out.flush();
+    }
+}
+
+const CSV_HEADER: &str = "frame,kind,queue,fence,gpu_us,complete,status";
+
+/// What became of a pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Status {
+    Complete,
+    Incomplete,
+    Unsubmitted,
+    Unfinished,
+    /// No room in the ring: the list was not timed.
+    Dropped,
+}
+
+/// A row of the CSV.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    frame: u64,
+    kind: Kind,
+    fence: Option<u64>,
+    us: Option<u64>,
+    status: Status,
+}
+
+impl Row {
+    fn csv(&self) -> String {
+        let kind = match self.kind {
+            Kind::Sync => "sync",
+            Kind::Check => "check",
+            Kind::Lists => "lists",
+            Kind::Pipeline => "pipeline",
+        };
+        let status = match self.status {
+            Status::Complete => "complete",
+            Status::Incomplete => "incomplete",
+            Status::Unsubmitted => "unsubmitted",
+            Status::Unfinished => "unfinished",
+            Status::Dropped => "dropped",
+        };
+        format!(
+            "{},{kind},direct,{},{},{},{status}",
+            self.frame,
+            self.fence.map_or(String::new(), |f| f.to_string()),
+            self.us.map_or(String::new(), |u| u.to_string()),
+            u8::from(self.status == Status::Complete)
+        )
+    }
+}
+
+/// A pair's bookkeeping.
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    kind: Kind,
+    /// The frame it was recorded in, then the one it was sent in.
+    frame: u64,
+    recorded: std::time::Instant,
+    /// Its submission's value on the host's fence, once sent.
+    fence: Option<u64>,
+}
+
+/// A pair not sent this long after it was recorded is counted unsubmitted
+/// (a list the title recorded and dropped): its place is needed again.
+const STALE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Since the start: pairs complete, incomplete, unsubmitted, dropped (no
+/// room in the ring) and unfinished.
+static OUTCOMES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// Where every pair of the ring stands, apart from the card (tested without
+/// one): taken ([`Ledger::alloc`]), sent with a fence value
+/// ([`Ledger::submitted`]), and given back with its outcome.
+struct Ledger {
+    slots: Vec<Option<Entry>>,
+    /// The places taken, in no order.
+    live: Vec<u32>,
+    next: u32,
+}
+
+impl Ledger {
+    fn new(pairs: u32) -> Ledger {
+        Ledger { slots: vec![None; pairs as usize], live: Vec::new(), next: 0 }
+    }
+
+    /// A place for a pair of `kind`, recorded in `frame`; none if the ring's
+    /// next place is still taken (counted dropped).
+    fn alloc(&mut self, kind: Kind, frame: u64, now: std::time::Instant) -> Option<u32> {
+        let pair = self.next;
+        if self.slots[pair as usize].is_some() {
+            OUTCOMES[3].fetch_add(1, Relaxed);
+            return None;
+        }
+        self.next = (self.next + 1) % self.slots.len() as u32;
+        self.slots[pair as usize] = Some(Entry { kind, frame, recorded: now, fence: None });
+        self.live.push(pair);
+        Some(pair)
+    }
+
+    fn submitted(&mut self, pair: u32, fence: u64, frame: u64) {
+        if let Some(Some(e)) = self.slots.get_mut(pair as usize) {
+            // (A list sent again keeps its first submission: the stamps are
+            // those of whichever run wrote last, read after both.)
+            e.fence = Some(e.fence.map_or(fence, |f| f.max(fence)));
+            e.frame = frame;
+        }
+    }
+
+    fn give_back(&mut self, pair: u32) -> Option<Entry> {
+        let e = self.slots.get_mut(pair as usize)?.take()?;
+        if let Some(i) = self.live.iter().position(|&p| p == pair) {
+            self.live.swap_remove(i);
+        }
+        Some(e)
+    }
+
+    fn unsubmitted(&mut self, pair: u32) -> Option<Row> {
+        let e = self.slots.get(pair as usize).copied().flatten()?;
+        if e.fence.is_some() {
+            // Sent: its outcome is the card's.
+            return None;
+        }
+        self.give_back(pair);
+        OUTCOMES[2].fetch_add(1, Relaxed);
+        Some(Row { frame: e.frame, kind: e.kind, fence: None, us: None, status: Status::Unsubmitted })
+    }
+
+    /// The pairs whose submission completed (`completed`, the host fence's
+    /// value, asked without waiting) read by `read` (begin and end stamps;
+    /// zeros where the card wrote nothing), and the stale unsent ones: their
+    /// rows, each with the pair's place (for its name).
+    fn ready(
+        &mut self,
+        completed: u64,
+        now: std::time::Instant,
+        frequency: u64,
+        read: impl Fn(u32) -> (u64, u64),
+    ) -> Vec<(u32, Row)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < self.live.len() {
+            let pair = self.live[i];
+            let Some(e) = self.slots[pair as usize] else {
+                self.live.swap_remove(i);
+                continue;
+            };
+            let row = match e.fence {
+                Some(fence) if completed != u64::MAX && fence <= completed => {
+                    let (begin, end) = read(pair);
+                    if begin != 0 && end >= begin {
+                        OUTCOMES[0].fetch_add(1, Relaxed);
+                        Some(Row { frame: e.frame, kind: e.kind, fence: Some(fence), us: Some(micros(begin, end, frequency)), status: Status::Complete })
+                    } else {
+                        OUTCOMES[1].fetch_add(1, Relaxed);
+                        Some(Row { frame: e.frame, kind: e.kind, fence: Some(fence), us: None, status: Status::Incomplete })
+                    }
+                }
+                None if now.duration_since(e.recorded) >= STALE => {
+                    OUTCOMES[2].fetch_add(1, Relaxed);
+                    Some(Row { frame: e.frame, kind: e.kind, fence: None, us: None, status: Status::Unsubmitted })
+                }
+                _ => None,
+            };
+            match row {
+                Some(row) => {
+                    self.slots[pair as usize] = None;
+                    self.live.swap_remove(i);
+                    out.push((pair, row));
+                }
+                None => i += 1,
+            }
+        }
+        out
+    }
+
+    /// Every pair still out, as unfinished; the ring emptied.
+    fn finish(&mut self) -> Vec<Row> {
+        let live = std::mem::take(&mut self.live);
+        live.into_iter()
+            .filter_map(|pair| self.slots[pair as usize].take())
+            .map(|e| {
+                OUTCOMES[4].fetch_add(1, Relaxed);
+                Row { frame: e.frame, kind: e.kind, fence: e.fence, us: None, status: Status::Unfinished }
+            })
+            .collect()
     }
 }
 
@@ -337,30 +614,27 @@ pub(crate) fn collect() {
     if !on() {
         return;
     }
+    // Asked without waiting: what the card has completed.
+    let completed = crate::host::host().map_or(0, crate::host::Host::fence_completed);
+    let mut rows = Vec::new();
     let mut meter = METER.lock().unwrap_or_else(|e| e.into_inner());
     let Some(Some(m)) = meter.as_mut() else {
         return;
     };
-    let now = std::time::Instant::now();
-    while let Some(&(pair, kind, at, frame)) = m.pending.front() {
-        if now.duration_since(at) < AFTER {
-            break;
-        }
-        m.pending.pop_front();
+    let mapped = m.mapped;
+    let ready = m.ledger.ready(completed, std::time::Instant::now(), m.frequency, |pair| {
         // SAFETY: the pair's sixteen bytes of the mapped read-back buffer;
-        // the card wrote them long ago or never.
-        let (begin, end) = unsafe {
-            let p = (m.mapped as *const u64).add(pair as usize * 2);
+        // its submission completed, or it was never sent.
+        unsafe {
+            let p = (mapped as *const u64).add(pair as usize * 2);
             (p.read_volatile(), p.add(1).read_volatile())
-        };
-        if std::mem::replace(&mut m.seen[pair as usize], (begin, end)) == (begin, end) {
-            // Never written since it was last read: its list did not run (yet).
-            gpu_csv(frame, kind, None);
-            continue;
         }
-        let us = micros(begin, end, m.frequency);
-        gpu_csv(frame, kind, (begin != 0 && end >= begin).then_some(us));
-        match kind {
+    });
+    for (pair, row) in ready {
+        let name = m.names.remove(&pair);
+        rows.push(row);
+        let Some(us) = row.us else { continue };
+        match row.kind {
             Kind::Sync => {
                 TOTALS[0].fetch_add(us, Relaxed);
                 TOTALS[1].fetch_add(1, Relaxed);
@@ -372,14 +646,14 @@ pub(crate) fn collect() {
             Kind::Lists => {
                 TOTALS[4].fetch_add(us, Relaxed);
                 TOTALS[5].fetch_add(1, Relaxed);
-                if let Some(name) = m.names.remove(&pair) {
+                if let Some(name) = name {
                     let e = m.by_name.entry(name).or_insert((0, 0));
                     e.0 += 1;
                     e.1 += us;
                 }
             }
             Kind::Pipeline => {
-                if let Some(name) = m.names.remove(&pair) {
+                if let Some(name) = name {
                     let e = m.by_pipeline.entry(name).or_insert((0, 0));
                     e.0 += 1;
                     e.1 += us;
@@ -425,6 +699,9 @@ pub(crate) fn collect() {
         }
         m.frames = 0;
     }
+    // (The CSV is written with the meter's lock let go.)
+    drop(meter);
+    write_rows(&rows);
 }
 
 #[cfg(test)]
@@ -440,6 +717,76 @@ mod tests {
         names.insert("mesh VS_A, pixel PS_B".to_string());
         names.insert("a".repeat(100));
         assert_eq!(name_of(&names), format!("3 pipelines: {} / compute CS_Blur", "a".repeat(60)));
+    }
+
+    fn at(ms: u64) -> std::time::Instant {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *T0.get_or_init(std::time::Instant::now) + std::time::Duration::from_millis(ms)
+    }
+
+    /// A pair is read when its own submission completed, whenever that is,
+    /// not after a fixed time; it goes to the frame it was sent in, with its
+    /// fence. A late card (a 3 s world-entry frame) leaves it pending, not
+    /// "incomplete".
+    #[test]
+    fn a_pair_is_read_when_its_submission_completed() {
+        let mut l = Ledger::new(8);
+        let a = l.alloc(Kind::Lists, 10, at(0)).unwrap();
+        let b = l.alloc(Kind::Sync, 10, at(0)).unwrap();
+        l.submitted(a, 5, 11);
+        l.submitted(b, 6, 11);
+        let stamps = |p: u32| if p == a { (1_000, 3_000) } else { (4_000, 5_000) };
+        // Fence 4 completed: neither is read, however long ago they were recorded.
+        assert!(l.ready(4, at(3_000), 1_000_000, stamps).is_empty());
+        let rows = l.ready(5, at(3_000), 1_000_000, stamps);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, Row { frame: 11, kind: Kind::Lists, fence: Some(5), us: Some(2_000), status: Status::Complete });
+        let rows = l.ready(6, at(3_000), 1_000_000, stamps);
+        assert_eq!(rows[0].1.status, Status::Complete);
+        assert!(l.live.is_empty());
+    }
+
+    /// Sent and completed without both stamps: incomplete, never a time. A
+    /// list reset unsent, or left unsent past `STALE`: unsubmitted. What is
+    /// out at the end: unfinished. The CSV says which.
+    #[test]
+    fn incomplete_unsubmitted_and_unfinished_are_told_apart() {
+        let mut l = Ledger::new(8);
+        let sent = l.alloc(Kind::Lists, 1, at(0)).unwrap();
+        let reset = l.alloc(Kind::Lists, 1, at(0)).unwrap();
+        let forgotten = l.alloc(Kind::Check, 1, at(0)).unwrap();
+        let late = l.alloc(Kind::Lists, 2, at(0)).unwrap();
+        l.submitted(sent, 3, 1);
+        l.submitted(late, 9, 2);
+        let row = l.unsubmitted(reset).unwrap();
+        assert_eq!(row.status, Status::Unsubmitted);
+        assert_eq!(row.csv(), "1,lists,direct,,,0,unsubmitted");
+        // A sent pair is not made unsubmitted by a reset.
+        assert!(l.unsubmitted(sent).is_none());
+        let rows = l.ready(3, at(STALE.as_millis() as u64 + 1), 1_000, |_| (0, 0));
+        let mut statuses: Vec<(u32, Status)> = rows.iter().map(|(p, r)| (*p, r.status)).collect();
+        statuses.sort_by_key(|s| s.0);
+        assert_eq!(statuses, vec![(sent, Status::Incomplete), (forgotten, Status::Unsubmitted)]);
+        let left = l.finish();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].status, Status::Unfinished);
+        assert_eq!(left[0].csv(), "2,lists,direct,9,,0,unfinished");
+    }
+
+    /// The ring never comes round to a pair not read yet: no room is a
+    /// dropped pair, and a place given back is taken again.
+    #[test]
+    fn a_full_ring_drops_instead_of_overwriting() {
+        let mut l = Ledger::new(2);
+        let a = l.alloc(Kind::Lists, 0, at(0)).unwrap();
+        let _b = l.alloc(Kind::Lists, 0, at(0)).unwrap();
+        assert!(l.alloc(Kind::Lists, 0, at(0)).is_none());
+        l.submitted(a, 1, 0);
+        assert_eq!(l.ready(1, at(0), 1_000, |_| (1, 2)).len(), 1);
+        assert_eq!(l.alloc(Kind::Lists, 0, at(0)), Some(a));
+        // A device lost reads every fence as u64::MAX: nothing is read as done.
+        l.submitted(a, 2, 0);
+        assert!(l.ready(u64::MAX, at(0), 1_000, |_| (1, 2)).is_empty());
     }
 
     #[test]

@@ -1509,6 +1509,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         }
     }
     tracing::error!("{text}");
+    // What the capture CSVs hold so far is kept (the process ends next).
+    crate::finish_captures();
     // Tests have no log: the reason goes to their output.
     #[cfg(test)]
     eprintln!("host GPU failure: {text}");
@@ -2428,6 +2430,10 @@ pub(crate) struct HostList {
     /// With `crate::cardmeter::pipelines`: the pair of the pipeline bound
     /// last, open until the next one is bound or the list closes.
     pipeline_meter: AtomicU32,
+    /// Every meter pair this recording began (VIREON): given the fence of the
+    /// submission that sends the list (`crate::cardmeter::submitted`), or
+    /// counted unsubmitted if the list is reset unsent.
+    meter_pairs: Mutex<Vec<u32>>,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -7777,6 +7783,11 @@ fn late_line(frames: f64) {
 
 pub(crate) mod aside;
 mod frame_log;
+
+/// [`frame_log::finish`], for `crate::finish_captures`.
+pub(crate) fn finish_frame_log() {
+    frame_log::finish();
+}
 pub(crate) mod awake;
 #[cfg(test)]
 mod bus;
@@ -8334,6 +8345,7 @@ impl Host {
                 _alive: Counted::new(),
                 meter: AtomicU32::new(meter),
                 pipeline_meter: AtomicU32::new(u32::MAX),
+                meter_pairs: Mutex::new(vec![meter]),
                 #[cfg(feature = "diagnostics")]
                 notes,
                 #[cfg(feature = "diagnostics")]
@@ -10300,6 +10312,8 @@ impl Host {
             }
             self.queue.Signal(&self.fence, h.fence)
         };
+        // Our own lists this thread recorded for it.
+        crate::cardmeter::submitted_own(h.fence);
         awake::sent(&self.device);
         #[cfg(feature = "diagnostics")]
         crate::timeline::sent(sending, h.fence, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -10916,6 +10930,8 @@ impl Host {
             // Its fence value now, under the lock: what is sent later, by
             // any thread, signals a higher one.
             *submitted += 1;
+            crate::cardmeter::submitted(runs.iter().flat_map(|l| l.take_meter_pairs()), *submitted);
+            crate::cardmeter::submitted_own(*submitted);
             let back = crate::picked::with(declared, &picked.written);
             let mut texture_back_ranges = Vec::new();
             for list in runs {
@@ -11003,6 +11019,8 @@ impl Host {
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            crate::cardmeter::submitted(runs.iter().flat_map(|l| l.take_meter_pairs()), *submitted);
+            crate::cardmeter::submitted_own(*submitted);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -11049,6 +11067,12 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        {
+            // The last group's value covers every list of the submission.
+            let last = *submitted + groups.len() as u64;
+            crate::cardmeter::submitted(runs.iter().flat_map(|l| l.take_meter_pairs()), last);
+            crate::cardmeter::submitted_own(last);
+        }
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();
@@ -11331,6 +11355,13 @@ impl Host {
             }
         }
         text
+    }
+
+    /// What the card has completed on the host's fence, asked without
+    /// waiting (`crate::cardmeter`); `u64::MAX` once the device is lost.
+    pub(crate) fn fence_completed(&self) -> u64 {
+        // SAFETY: a plain query of our fence.
+        unsafe { self.fence.GetCompletedValue() }
     }
 
     /// Ticks a second of the queue's timestamps; 0 if it has none
@@ -11881,8 +11912,11 @@ impl HostList {
         // before (the commands of that reset are still in it); any other has
         // lost the timestamp it was begun with.
         if !left_open || self.meter.load(Ordering::Relaxed) == u32::MAX {
-            self.meter
-                .store(crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw(), Ordering::Relaxed);
+            // What the last recording began and never sent will not be written.
+            crate::cardmeter::unsubmitted(std::mem::take(&mut *self.meter_pairs.lock().unwrap_or_else(|e| e.into_inner())));
+            let pair = crate::cardmeter::begin(&self.list, crate::cardmeter::Kind::Lists).raw();
+            self.meter.store(pair, Ordering::Relaxed);
+            self.meter_pairs.lock().unwrap_or_else(|e| e.into_inner()).push(pair);
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12590,7 +12624,9 @@ impl HostList {
         if crate::cardmeter::pipelines() {
             // The pipeline before it ends here on the card's clock.
             crate::cardmeter::end(&self.list, crate::cardmeter::Span::from_raw(self.pipeline_meter.swap(u32::MAX, Ordering::Relaxed)));
-            self.pipeline_meter.store(crate::cardmeter::begin_named(&self.list, name).raw(), Ordering::Relaxed);
+            let pair = crate::cardmeter::begin_named(&self.list, name).raw();
+            self.pipeline_meter.store(pair, Ordering::Relaxed);
+            self.meter_pairs.lock().unwrap_or_else(|e| e.into_inner()).push(pair);
         }
     }
 
@@ -13306,6 +13342,12 @@ impl HostList {
             Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
             _ => deferred.copied_into.push((copy, written)),
         }
+    }
+
+    /// The meter pairs of this recording (VIREON), taken: its submission has
+    /// a fence value now.
+    fn take_meter_pairs(&self) -> Vec<u32> {
+        std::mem::take(&mut *self.meter_pairs.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// The list is submitted, its uploads decided: what its copies and

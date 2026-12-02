@@ -34,10 +34,11 @@ param(
     [string]$Dlss = "performance",
     [switch]$SeriesS,
     [string]$Out = (Join-Path $env:LOCALAPPDATA "vireon\trials"),
-    # Variants by name: the switches each sets on top of the control (default: control,
-    # and control with exact refresh runs). NEXUS-A (VICTORY_SUB_PIECES=1) is in neither: its
-    # first version hung the card; test its fix as a variant of its own, e.g.
-    # -Variants ([ordered]@{ "control" = @(); "nexus-a" = @("VICTORY_SUB_PIECES=1") })
+    # Variants by name: the switches each sets on top of the control. The first is the
+    # control: the summary compares every other with it (set.json's control_variant). The
+    # default: the control (NEXUS-A off), exact refresh runs asked the old way (their write-watch
+    # asking still by envelopes, VICTORY_EXACT_ASK=0), exact runs end to end, and the repaired
+    # NEXUS-A sub-page shader as a variant of its own.
     $Variants = $null,
     [switch]$WarmUp,
     # Write the F1 menu's saved choices (resolution, DLSS, frame generation off, uncapped) so
@@ -47,8 +48,10 @@ param(
 $ErrorActionPreference = "Stop"
 if ($null -eq $Variants) {
     $Variants = [ordered]@{
-        "control" = @();
-        "exact"   = @("VICTORY_EXACT_RUNS=1");
+        "control"        = @();
+        "exact-envelope" = @("VICTORY_EXACT_RUNS=1", "VICTORY_EXACT_ASK=0");
+        "exact"          = @("VICTORY_EXACT_RUNS=1");
+        "nexus-a"        = @("VICTORY_SUB_PIECES=1");
     }
 }
 $names = @($Variants.Keys)
@@ -95,8 +98,11 @@ if (Test-Path $menuFile) {
 $set = Join-Path $Out (Get-Date -Format "yyyyMMdd-HHmmss")
 New-Item -ItemType Directory -Force -Path $set | Out-Null
 $head = (& git -C (Join-Path $PSScriptRoot "..") rev-parse HEAD 2>$null)
+# `control_variant` and `order` are what the summary reads: which variant is the control,
+# whatever the names sort as.
 @{ commit = $head; game_dir = (Split-Path $Game); res = $Res; dlss = $Dlss; series_s = [bool]$SeriesS;
-   variants = $Variants; control = $control; trials = $Trials } | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $set "set.json")
+   variants = $Variants; control = $control; trials = $Trials; control_variant = $names[0]; order = $names } |
+   ConvertTo-Json -Depth 4 | Set-Content (Join-Path $set "set.json")
 
 function Start-Trial([string]$name, [string[]]$switches, [string]$tag) {
     $csv = Join-Path $set "$tag.csv"
@@ -122,8 +128,13 @@ function Start-Trial([string]$name, [string[]]$switches, [string]$tag) {
 }
 
 if ($WarmUp) { Start-Trial "warm-up" $Variants[$names[0]] "warmup" }
+# Counterbalanced: trial t starts at variant (t - 1), so none always runs first (A B C, B C A,
+# C A B, ...): what a run leaves behind (file cache, shader cache, heat) falls on each in turn.
 for ($t = 1; $t -le $Trials; $t++) {
-    foreach ($name in $names) { Start-Trial $name $Variants[$name] "$name-$t" }
+    for ($k = 0; $k -lt $names.Count; $k++) {
+        $name = $names[($k + $t - 1) % $names.Count]
+        Start-Trial $name $Variants[$name] "$name-$t"
+    }
 }
 Write-Host ""
 # The summary: the launcher's own analysis (the same route rule as RESULTS).

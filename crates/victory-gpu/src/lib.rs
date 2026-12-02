@@ -298,6 +298,17 @@ pub fn off_the_frames_cores() -> usize {
 }
 
 /// Frames the title has begun (its frame waits that ended), for logs.
+/// The run ends cleanly (or the device is lost): the GPU timing CSV writes
+/// its pairs still out as unfinished and both capture CSVs are flushed
+/// (VIREON). Safe to call more than once.
+pub fn finish_captures() {
+    #[cfg(windows)]
+    {
+        cardmeter::finish();
+        host::finish_frame_log();
+    }
+}
+
 pub fn frames_begun() -> u64 {
     frame::current()
 }

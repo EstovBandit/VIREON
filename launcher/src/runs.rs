@@ -55,6 +55,16 @@ pub struct Stats {
     pub gpu_p50_ms: Option<f64>,
     pub gpu_frames: u64,
     pub gpu_incomplete: u64,
+    /// Route frames left out of the card's median because a timed list of theirs was
+    /// incomplete, unfinished or dropped (a frame with one timed list and one missing is no
+    /// complete GPU frame), and timed lists the title reset unsent.
+    pub gpu_frames_incomplete: u64,
+    pub gpu_unsubmitted: u64,
+    /// The route as wall time (seconds since 1970), from the CSV's `unix_ms`: the log's
+    /// lines (the CPU's numbers) are taken over it. `None`: an older CSV, and the CPU's
+    /// numbers are of the whole log ([`Stats::cpu_in_route`] false).
+    pub route_unix: Option<(f64, f64)>,
+    pub cpu_in_route: bool,
 }
 
 impl Stats {
@@ -200,10 +210,21 @@ fn account(line: &str) -> Option<Account> {
     Some((stamp_seconds(line), ms, preparing, gpu))
 }
 
-/// Means of the log's frame-account lines: ms a frame, preparing, on the GPU (whatever other
-/// lines the log has).
-fn account_means(log: &str) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let all: Vec<Account> = log.lines().filter_map(account).collect();
+/// Whether a log line stamped `at` (seconds since 1970) lies in `window`: a per-second line
+/// covers the second before its stamp, and counts if that second's middle is inside. Without
+/// a window, every line; without a stamp, none of a window.
+fn in_window(at: Option<f64>, window: Option<(f64, f64)>) -> bool {
+    match (window, at) {
+        (None, _) => true,
+        (Some((a, b)), Some(t)) => (a..=b).contains(&(t - 0.5)),
+        (Some(_), None) => false,
+    }
+}
+
+/// Means of the log's frame-account lines stamped inside `window` (the route as wall time;
+/// `None`: every line): ms a frame, preparing, on the GPU.
+fn account_means_in(log: &str, window: Option<(f64, f64)>) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let all: Vec<Account> = log.lines().filter_map(account).filter(|a| in_window(a.0, window)).collect();
     if all.is_empty() {
         return (None, None, None);
     }
@@ -293,22 +314,25 @@ pub struct Present {
     /// The title's presents so far when this one was shown (the fifth column; the host's
     /// own count where an older runtime wrote four).
     pub title_frame: u64,
+    /// The wall clock at this present, ms since 1970 (the sixth column), if written.
+    pub unix_ms: Option<f64>,
 }
 
-/// The rows of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws`), and whether it ended on
-/// a whole line.
+/// The rows of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws[,title_frame[,unix_ms]]`),
+/// and whether it ended on a whole line.
 pub fn presents(csv: &str) -> (Vec<Present>, bool) {
     let mut rows = Vec::new();
     for line in csv.lines().skip(1) {
         let f: Vec<&str> = line.split(',').collect();
-        if !(4..=5).contains(&f.len()) {
+        if !(4..=6).contains(&f.len()) {
             continue;
         }
         if let (Ok(frame), Ok(elapsed_ms), Ok(frame_ms), Ok(draws)) =
             (f[0].parse(), f[1].parse(), f[2].parse(), f[3].trim().parse())
         {
             let title_frame = f.get(4).and_then(|t| t.trim().parse().ok()).unwrap_or(frame);
-            rows.push(Present { frame, elapsed_ms, frame_ms, draws, title_frame });
+            let unix_ms = f.get(5).and_then(|t| t.trim().parse().ok());
+            rows.push(Present { frame, elapsed_ms, frame_ms, draws, title_frame, unix_ms });
         }
     }
     (rows, csv.ends_with('\n'))
@@ -336,25 +360,55 @@ pub fn auto_route(rows: &[Present]) -> Option<(f64, f64)> {
     None
 }
 
-/// Card time per presented frame from a GPU timing CSV (`frame,kind,queue,gpu_us,complete`,
-/// `VICTORY_GPU_CSV`): a list recorded after the title's `k`-th present belongs to its
-/// frame `k + 1`, the per-frame CSV's row whose `title_frame` is `k + 1`. Lists of every kind are summed but `pipeline`, which are
-/// parts of lists. Also the timed lists never completed.
-pub fn gpu_per_frame(csv: &str) -> (std::collections::BTreeMap<u64, f64>, u64) {
-    let mut per = std::collections::BTreeMap::new();
-    let mut incomplete = 0;
-    for line in csv.lines().skip(1) {
-        let f: Vec<&str> = line.split(',').collect();
-        if f.len() != 5 || f[1] == "pipeline" {
+/// The GPU timing CSV (`VICTORY_GPU_CSV`) by frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GpuFrames {
+    /// Card time (ms) of each frame all of whose timed lists completed, by the title frame
+    /// they are presented as.
+    pub complete: std::collections::BTreeMap<u64, f64>,
+    /// Frames with a timed list incomplete, unfinished or dropped: no complete GPU frame,
+    /// whatever their other lists say.
+    pub incomplete_frames: std::collections::BTreeSet<u64>,
+    /// Rows by what became of them: incomplete (and unfinished, and dropped), unsubmitted.
+    pub incomplete_rows: u64,
+    pub unsubmitted_rows: u64,
+}
+
+/// Reads a GPU timing CSV by its header: `frame,kind,queue,fence,gpu_us,complete,status`
+/// (VIREON's) or the older `frame,kind,queue,gpu_us,complete`. Pipeline rows are inside a
+/// list's and not counted again. A list the title reset unsent ran nothing: counted, its
+/// frame not made incomplete by it.
+pub fn gpu_per_frame(csv: &str) -> GpuFrames {
+    let mut out = GpuFrames::default();
+    let mut lines = csv.lines();
+    let Some(header) = lines.next() else { return out };
+    let cols: Vec<&str> = header.split(',').map(str::trim).collect();
+    let col = |name: &str| cols.iter().position(|c| *c == name);
+    let (Some(frame_at), Some(kind_at), Some(us_at), Some(complete_at)) = (col("frame"), col("kind"), col("gpu_us"), col("complete")) else {
+        return out;
+    };
+    let status_at = col("status");
+    let mut sums: std::collections::BTreeMap<u64, f64> = std::collections::BTreeMap::new();
+    for line in lines {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        if f.len() != cols.len() || f[kind_at] == "pipeline" {
             continue;
         }
-        let Ok(frame) = f[0].parse::<u64>() else { continue };
-        match (f[4].trim(), f[3].parse::<f64>()) {
-            ("1", Ok(us)) => *per.entry(frame + 1).or_insert(0.0) += us / 1000.0,
-            _ => incomplete += 1,
+        let Ok(frame) = f[frame_at].parse::<u64>() else { continue };
+        // (The CSV's frame is the one prepared; it is presented as the next title frame.)
+        let shown = frame + 1;
+        let status = status_at.map_or(if f[complete_at] == "1" { "complete" } else { "incomplete" }, |i| f[i]);
+        match (status, f[complete_at], f[us_at].parse::<f64>()) {
+            ("complete", "1", Ok(us)) => *sums.entry(shown).or_insert(0.0) += us / 1000.0,
+            ("unsubmitted", ..) => out.unsubmitted_rows += 1,
+            _ => {
+                out.incomplete_rows += 1;
+                out.incomplete_frames.insert(shown);
+            }
         }
     }
-    (per, incomplete)
+    out.complete = sums.into_iter().filter(|(frame, _)| !out.incomplete_frames.contains(frame)).collect();
+    out
 }
 
 /// The numbers of a per-frame CSV over its route (`route`, or [`auto_route`]): exact
@@ -386,15 +440,21 @@ pub fn analyse_csv(csv: &str, entry: f64, log: Option<&str>, route: Option<(f64,
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
     let entry_ms: Vec<f64> = entry_rows.iter().map(|r| r.frame_ms).collect();
-    let account = log.map(account_means);
-    let (gpu_p50_ms, gpu_frames, gpu_incomplete) = match gpu.map(gpu_per_frame) {
-        Some((per, incomplete)) => {
-            let mut g: Vec<f64> = warm.iter().filter_map(|r| per.get(&r.title_frame).copied()).collect();
-            g.sort_by(f64::total_cmp);
-            let p50 = (!g.is_empty()).then(|| g[(g.len() - 1) / 2]);
-            (p50, g.len() as u64, incomplete)
+    // The CPU's numbers over the warm route only, as wall time.
+    let route_unix = match (warm.first().and_then(|r| r.unix_ms), warm.last().and_then(|r| r.unix_ms)) {
+        (Some(a), Some(b)) if b > a => Some((a / 1000.0, b / 1000.0)),
+        _ => None,
+    };
+    let account = log.map(|log| account_means_in(log, route_unix));
+    let (gpu_p50_ms, gpu_frames, gpu_incomplete, gpu_frames_incomplete, gpu_unsubmitted) = match gpu.map(gpu_per_frame) {
+        Some(g) => {
+            let mut times: Vec<f64> = warm.iter().filter_map(|r| g.complete.get(&r.title_frame).copied()).collect();
+            times.sort_by(f64::total_cmp);
+            let p50 = (!times.is_empty()).then(|| times[(times.len() - 1) / 2]);
+            let left_out = warm.iter().filter(|r| g.incomplete_frames.contains(&r.title_frame)).count() as u64;
+            (p50, times.len() as u64, g.incomplete_rows, left_out, g.unsubmitted_rows)
         }
-        None => (None, 0, 0),
+        None => (None, 0, 0, 0, 0),
     };
     Some(Stats {
         seconds,
@@ -421,6 +481,10 @@ pub fn analyse_csv(csv: &str, entry: f64, log: Option<&str>, route: Option<(f64,
         gpu_p50_ms,
         gpu_frames,
         gpu_incomplete,
+        gpu_frames_incomplete,
+        gpu_unsubmitted,
+        cpu_in_route: route_unix.is_some(),
+        route_unix,
     })
 }
 
@@ -446,12 +510,18 @@ fn numbers(text: &str) -> Vec<f64> {
         .collect()
 }
 
-pub fn log_counters(log: &str) -> LogCounters {
+/// What the log says beside the frame times, of the lines stamped inside `window` (the route as wall time, see
+/// [`Stats::route_unix`]); the crash and the VRAM peak are of the whole log.
+pub fn log_counters_in(log: &str, window: Option<(f64, f64)>) -> LogCounters {
     let mut sums = [0.0; 8];
     let mut lines = 0.0;
     let mut vram: Option<f64> = None;
     let (mut dropped, mut frames_lines) = (0.0, 0.0);
     for line in log.lines() {
+        let inside = in_window(stamp_seconds(line), window);
+        if !inside && !line.contains("memory now:") {
+            continue;
+        }
         if let Some(at) = line.find("refreshes per frame, taken apart") {
             // After the switch's value: the eight numbers in the order printed.
             let tail = &line[at..];
@@ -571,7 +641,73 @@ mod tests {
         let st = analyse_csv(&csv, 0.0, None, Some((0.0, 10.0)), Some(&gpu)).unwrap();
         assert_eq!(st.gpu_p50_ms, Some(22.0));
         assert_eq!(st.gpu_incomplete, 1);
-        assert_eq!(st.gpu_frames, 60);
+        // The frame with the unfinished list is no complete GPU frame (VIREON).
+        assert_eq!((st.gpu_frames, st.gpu_frames_incomplete), (59, 1));
+    }
+
+    /// VIREON's GPU CSV: a frame with one timed list complete and one incomplete, unfinished
+    /// or dropped is no complete GPU frame, and is counted apart; a list reset unsent is
+    /// counted, its frame still complete.
+    #[test]
+    fn a_frame_with_a_missing_list_is_no_complete_gpu_frame() {
+        let csv = csv_of(&vec![(33.0, 4000); 60]);
+        let mut gpu = String::from("frame,kind,queue,fence,gpu_us,complete,status\n");
+        for k in 100..160 {
+            gpu.push_str(&format!("{k},lists,direct,{k},20000,1,complete\n{k},pipeline,direct,{k},9999,1,complete\n"));
+            match k {
+                107 => gpu.push_str("107,sync,direct,107,,0,incomplete\n"),
+                108 => gpu.push_str("108,check,direct,,,0,dropped\n"),
+                109 => gpu.push_str("109,lists,direct,109,,0,unfinished\n"),
+                110 => gpu.push_str("110,lists,direct,,,0,unsubmitted\n"),
+                _ => gpu.push_str(&format!("{k},sync,direct,{k},2000,1,complete\n")),
+            }
+        }
+        let g = gpu_per_frame(&gpu);
+        assert_eq!(g.incomplete_frames.iter().copied().collect::<Vec<_>>(), vec![108, 109, 110]);
+        assert_eq!((g.incomplete_rows, g.unsubmitted_rows), (3, 1));
+        assert!(!g.complete.contains_key(&108) && g.complete.get(&111) == Some(&20.0));
+        let st = analyse_csv(&csv, 0.0, None, Some((0.0, 10.0)), Some(&gpu)).unwrap();
+        assert_eq!(st.gpu_frames, 57);
+        assert_eq!((st.gpu_frames_incomplete, st.gpu_incomplete, st.gpu_unsubmitted), (3, 3, 1));
+        assert_eq!(st.gpu_p50_ms, Some(22.0));
+    }
+
+    /// The CPU's numbers (frame-account and refresh lines) are of the route only, by the
+    /// per-present CSV's wall clock: the loading screen's busy seconds before it and the menu
+    /// after it do not move them. An older CSV without the clock says so.
+    #[test]
+    fn cpu_numbers_are_of_the_route_only() {
+        // Presents at 10:00:00 + 1 s, one every 50 ms; menu (4 draws) for 10 s, then 20 s of
+        // gameplay, then menu again.
+        let t0 = 1_796_119_200_000.0; // 2026-12-01T10:00:00Z in ms since 1970
+        let mut csv = String::from("frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms\n");
+        for i in 0..800 {
+            let elapsed = 50.0 * (i + 1) as f64;
+            let draws = if (200..600).contains(&i) { 4000 } else { 4 };
+            csv.push_str(&format!("{},{elapsed:.3},50.000,{draws},{},{:.0}\n", i + 1, i + 1, t0 + 1000.0 + elapsed));
+        }
+        let line = |sec: u32, preparing: f64| {
+            format!(
+                "2026-12-01T10:00:{sec:02}.000000Z  INFO victory_gpu::host: 20.0 fps, 50.0 ms/frame ({preparing:.1} preparing: copies 1.0 ms 1.0 MB, textures 1.0 ms 1.0 MB; 9.0 on the GPU; 1.0 copying back 0.1 MB), 4000 draws/frame, dropped 0 draws or dispatches (0 being made)\n\
+                 2026-12-01T10:00:{sec:02}.000000Z  INFO victory_gpu::host: refreshes per frame, taken apart (VIREON; VICTORY_EXACT_RUNS=0): clean checks 1.00 ms for 10 ranges, 5 of them clean; updates {preparing:.2} ms (threads' sum) for 4 ranges; texture refreshes beside them 1.00 ms (threads' sum) for 2; the submitting thread waited 1.00 ms for the parallel passes\n"
+            )
+        };
+        let mut log = String::new();
+        for sec in 1..=40 {
+            // Loading (before 11 s) and the menu after (past 31 s): 90 ms preparing; the route: 30.
+            let gameplay = (12..=31).contains(&sec);
+            log.push_str(&line(sec, if gameplay { 30.0 } else { 90.0 }));
+        }
+        let st = analyse_csv(&csv, 0.0, Some(&log), None, None).unwrap();
+        assert!(st.cpu_in_route);
+        assert_eq!(st.preparing_ms, Some(30.0));
+        let c = log_counters_in(&log, st.route_unix);
+        assert_eq!(c.refresh.map(|r| r[3]), Some(30.0));
+        // The same frames without the clock: the whole log, and said so.
+        let old: String = csv.lines().map(|l| l.rsplit_once(',').unwrap().0.to_owned() + "\n").collect();
+        let st = analyse_csv(&old, 0.0, Some(&log), None, None).unwrap();
+        assert!(!st.cpu_in_route);
+        assert!(st.preparing_ms.unwrap() > 30.0);
     }
 
     #[test]
@@ -583,7 +719,7 @@ t INFO victory_gpu::host: memory now: committed 22132 MB, the card's own 7973 MB
 t INFO victory_gpu::host: memory now: committed 22870 MB, the card's own 8104 MB in use of a budget of 8915 MB, the PC's shared with the card 5955 MB in use
 t INFO victory_gpu::host: 26.9 fps, 37.2 ms/frame (27.1 preparing: copies 12.9 ms 41.8 MB, textures 1.3 ms 34.9 MB; 6.2 on the GPU; 0.8 copying back 0.1 MB), 1609 draws/frame, dropped 3 draws or dispatches (2 being made)
 ";
-        let c = log_counters(log);
+        let c = log_counters_in(log, None);
         assert_eq!(c.refresh, Some([1.0, 4640.5, 3644.5, 5.0, 896.0, 2.0, 20.0, 1.5]));
         assert_eq!(c.vram_peak_mb, Some(8104.0));
         assert_eq!(c.dropped_per_frame, Some(3.0));

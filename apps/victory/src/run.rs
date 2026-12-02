@@ -832,9 +832,10 @@ pub fn run(
     };
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let code = main.join().map_err(|_| anyhow::anyhow!("title main thread panicked"));
+    // The capture CSVs are complete (VIREON): pairs still out written as unfinished.
+    victory_hle::finish_captures();
+    let code = code??;
     println!("title exited with {code}");
     #[cfg(windows)]
     victory_hle::heap_hooks::write_trace();
@@ -1078,6 +1079,7 @@ fn hang_watch() {
             if exit != 0 && stood >= exit {
                 eprintln!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}): the process ends (VICTORY_HANG_EXIT_S={exit})");
                 victory_loader::log_crash(&format!("VIctory: hang watch: no frame begun for {stood} s (frame {frame}); ended (VICTORY_HANG_EXIT_S)"));
+                victory_hle::finish_captures();
                 // SAFETY: ends our own process.
                 unsafe {
                     windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), 0xDEAD);
