@@ -2,7 +2,7 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
-use super::bitcode::{Attr, Md, Module, Ty, V};
+use super::bitcode::{Attr, Bin, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -318,6 +318,35 @@ pub fn raw_views() -> u32 {
         return first;
     }
     RAW_VIEWS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Where a heap sampler's comparison variant lies past its own slot (VIREON,
+/// [`sampler_variants`]): the host's shader-visible sampler heaps hold 2,048.
+pub const SAMPLER_VARIANT_OFFSET: u32 = 1024;
+
+/// `VICTORY_SAMPLER_VARIANTS=1` (VIREON; off by default): a comparison
+/// instruction reads its heap sampler's comparison variant,
+/// [`SAMPLER_VARIANT_OFFSET`] slots past the sampler, and every other
+/// instruction the plain one at the sampler's slot; the runtime writes both
+/// (`victory-gpu`'s `sampler::variants`). The console compares by the
+/// instruction, with the sampler's function; without the switch the host's
+/// sampler kind is guessed from that function (never and always: plain;
+/// less ... greater-or-equal: comparison), and an instruction of the other
+/// kind reads it undefined. Indices from memory or computed in the shader
+/// alike (dynamic indexing): the variant is chosen at the read.
+pub fn sampler_variants() -> bool {
+    #[cfg(test)]
+    if let Some(on) = SAMPLER_VARIANTS_HERE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_SAMPLER_VARIANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`sampler_variants`] for one test's translations.
+    pub(crate) static SAMPLER_VARIANTS_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(crate) struct Shader {
@@ -773,11 +802,20 @@ impl Shader {
             // got yet) stays inside the largest heap there is.
             // shortcut: not the bound heap's own count, which a title
             // heap smaller than 2,048 would need.
-            let last = self.m.i32(2047);
+            // VIREON: with comparison variants ([`sampler_variants`]) the
+            // title's samplers end at the variants' offset, and a comparison
+            // instruction (its handle's props say so) reads the variant.
+            let variants = sampler_variants();
+            let last = self.m.i32(if variants { SAMPLER_VARIANT_OFFSET - 1 } else { 2047 });
             let i32t = self.t.i32;
             let v = self.op(block, "binary.i32", Attr::ReadNone, i32t, 40, &[index, last]);
             self.m.tag(v, super::bitcode::Tag::Clamp);
-            v
+            if variants && props.0 & 0x8000 != 0 {
+                let offset = self.m.i32(SAMPLER_VARIANT_OFFSET);
+                self.m.bin(block, Bin::Add, v, offset)
+            } else {
+                v
+            }
         } else {
             index
         };

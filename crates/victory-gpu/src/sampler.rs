@@ -26,10 +26,62 @@ struct Fields {
     border: [f32; 4],
 }
 
+/// Which host sampler a console sampler becomes (VIREON).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Variant {
+    /// As before: a comparison sampler when its function is a real test
+    /// (less ... greater-or-equal), else a plain one.
+    Inferred,
+    /// For instructions that do not compare (min/max reduction kept).
+    Plain,
+    /// For the comparison instructions (`_c`): a comparison sampler with
+    /// the sampler's function, never and always included.
+    Comparison,
+}
+
+/// `VICTORY_SAMPLER_VARIANTS=1` (VIREON; off by default until a run shows
+/// the title's sampler heaps fit): every heap sampler is written twice, a
+/// plain one at its slot and a comparison one [`VARIANT_OFFSET`] slots on,
+/// and the translator (`victory_shader::emit`, the same switch) reads the
+/// one its instruction needs. The console compares when the instruction
+/// says so, with the sampler's function; the host's sampler kind had to be
+/// guessed from that function, so a comparison with a sampler of function
+/// always or never read a plain sampler, and a plain read of a sampler with
+/// a real test read a comparison one (both undefined on the host). Only for
+/// title sampler heaps of at most [`VARIANT_OFFSET`] samplers: the host's
+/// shader-visible sampler heaps hold 2,048.
+pub(crate) fn variants() -> bool {
+    victory_shader::emit::sampler_variants()
+}
+
+/// Where a sampler's comparison variant lies past its own slot.
+pub(crate) const VARIANT_OFFSET: u32 = victory_shader::emit::SAMPLER_VARIANT_OFFSET;
+
+/// The variant `v` of a sampler the title described for the host
+/// (`CreateSampler`, a D3D12 description): its comparison bit set or
+/// cleared, its function kept (a comparison sampler with function 0, none,
+/// takes never).
+pub(crate) fn variant_of(desc: &D3D12_SAMPLER_DESC, v: Variant) -> D3D12_SAMPLER_DESC {
+    let filter = desc.Filter.0 as u32;
+    let reduction = filter >> 7 & 3;
+    let reduction = match v {
+        Variant::Inferred => reduction,
+        Variant::Plain if reduction == 1 => 0,
+        Variant::Plain => reduction,
+        Variant::Comparison => 1,
+    };
+    let func = if v == Variant::Comparison && desc.ComparisonFunc.0 == 0 { D3D12_COMPARISON_FUNC_NEVER } else { desc.ComparisonFunc };
+    D3D12_SAMPLER_DESC { Filter: D3D12_FILTER((filter & !(3 << 7) | reduction << 7) as i32), ComparisonFunc: func, ..*desc }
+}
+
 impl Fields {
     /// `aniso_point_mip`: the host filters anisotropically with point mips
     /// ([`aniso_point_mip`]).
     fn host(&self, aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+        self.host_as(aniso_point_mip, Variant::Inferred)
+    }
+
+    fn host_as(&self, aniso_point_mip: bool, variant: Variant) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
         let aniso = self.mag >= 2 || self.min >= 2;
         // The console compares when the instruction says so, with the
@@ -38,10 +90,16 @@ impl Fields {
         // never, always and none are plain samplers.
         const LESS: u32 = 2;
         const GREATER_EQUAL: u32 = 7;
-        let compares = (LESS..=GREATER_EQUAL).contains(&self.compare);
-        let reduction = match self.mode {
-            1 => 2,
-            2 => 3,
+        let compares = match variant {
+            Variant::Inferred => (LESS..=GREATER_EQUAL).contains(&self.compare),
+            Variant::Plain => false,
+            Variant::Comparison => true,
+        };
+        let reduction = match (variant, self.mode) {
+            // A comparison instruction compares, whatever the reduction.
+            (Variant::Comparison, _) => 1,
+            (_, 1) => 2,
+            (_, 2) => 3,
             _ => u32::from(compares),
         };
         let filter = if aniso {
@@ -76,7 +134,8 @@ impl Fields {
                 1
             },
             ComparisonFunc: if reduction == 1 {
-                D3D12_COMPARISON_FUNC(self.compare as i32)
+                // (0, none, is never: what a comparison with no function set gives.)
+                D3D12_COMPARISON_FUNC(self.compare.max(1) as i32)
             } else {
                 D3D12_COMPARISON_FUNC_NEVER
             },
@@ -166,6 +225,15 @@ fn finite_lod(value: f32, fallback: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 /// `aniso_point_mip`: as [`aniso_point_mip`] says.
 pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER_DESC {
+    fields(words).host(aniso_point_mip)
+}
+
+/// [`console`] as variant `variant` ([`variants`]).
+pub(crate) fn console_as(words: &[u32; 27], aniso_point_mip: bool, variant: Variant) -> D3D12_SAMPLER_DESC {
+    fields(words).host_as(aniso_point_mip, variant)
+}
+
+fn fields(words: &[u32; 27]) -> Fields {
     let f = |i: usize| f32::from_bits(words[i]);
     Fields {
         mag: words[1],
@@ -180,12 +248,51 @@ pub(crate) fn console(words: &[u32; 27], aniso_point_mip: bool) -> D3D12_SAMPLER
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host(aniso_point_mip)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VIREON: the plain and the comparison variant of one descriptor, for every function:
+    /// less and greater-or-equal, and never and always, which the inferred kind made plain
+    /// (a comparison read of them was undefined on the host).
+    #[test]
+    fn plain_and_comparison_variants_of_one_descriptor() {
+        let mut w = [0u32; 27];
+        w[1] = 1;
+        w[2] = 1;
+        w[3] = 2;
+        w[10] = 13.0f32.to_bits();
+        for (func, inferred_compares) in [(2, true), (7, true), (1, false), (8, false), (4, true), (0, false)] {
+            w[16] = func;
+            let plain = console_as(&w, true, Variant::Plain);
+            let cmp = console_as(&w, true, Variant::Comparison);
+            let inferred = console(&w, true);
+            assert_eq!(plain.Filter.0 >> 7 & 3, 0, "func {func}: plain");
+            assert_eq!(cmp.Filter.0 >> 7 & 3, 1, "func {func}: comparison");
+            assert_eq!(cmp.ComparisonFunc.0, func.max(1) as i32, "func {func}: its own function, never for none");
+            assert_eq!(inferred.Filter.0 >> 7 & 3 == 1, inferred_compares, "func {func}: as before");
+            // The filtering is the same in both.
+            assert_eq!(plain.Filter.0 & 0x7F, cmp.Filter.0 & 0x7F);
+        }
+        // A minimum reduction stays in the plain one; the comparison one compares.
+        w[5] = 1;
+        w[16] = 4;
+        assert_eq!(console_as(&w, true, Variant::Plain).Filter.0 >> 7 & 3, 2);
+        assert_eq!(console_as(&w, true, Variant::Comparison).Filter.0 >> 7 & 3, 1);
+        // A D3D12 description: the comparison bit set or cleared, the function kept.
+        let d3d = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+            ..Default::default()
+        };
+        assert_eq!(variant_of(&d3d, Variant::Plain).Filter, D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT);
+        assert_eq!(variant_of(&d3d, Variant::Comparison).Filter, d3d.Filter);
+        let plain = D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR, ..Default::default() };
+        let c = variant_of(&plain, Variant::Comparison);
+        assert_eq!((c.Filter, c.ComparisonFunc), (D3D12_FILTER_COMPARISON_MIN_MAG_MIP_LINEAR, D3D12_COMPARISON_FUNC_NEVER));
+    }
 
     #[test]
     fn console_descriptions_decode() {

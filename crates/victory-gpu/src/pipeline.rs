@@ -203,7 +203,7 @@ impl Shader {
                         "shader translated"
                     ),
                     Err(e) => {
-                        refused::untranslated(&self.hash);
+                        refused::untranslated(&self.hash, &e.to_string());
                         tracing::warn!(
                             stage = self.stage,
                             hash = %self.hash,

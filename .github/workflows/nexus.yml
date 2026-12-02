@@ -27,8 +27,8 @@ jobs:
       - name: Sub-page compare on WARP, and the compare tests beside it
         env:
           VIREON_REQUIRE_WARP: "1"
-        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare no_load_in_a_select gpu_written_tests cardmeter asking_runs_tests part_jobs_tests warp_card_compare shader_cache vireon_cap_tests first_upload written_spans_tests indirect_audit_tests indirect::merge frame_log endpoint_tests zero_order_tests tiles::tests miss_tests --nocapture
-      - name: Shader translator (the hair fold)
-        run: cargo test --locked -p victory-shader --lib -- bitcode::opt
+        run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare no_load_in_a_select gpu_written_tests cardmeter asking_runs_tests part_jobs_tests warp_card_compare shader_cache vireon_cap_tests first_upload written_spans_tests indirect_audit_tests indirect::merge frame_log endpoint_tests zero_order_tests tiles::tests miss_tests sampler::tests --nocapture
+      - name: Shader translator (the hair fold, comparison reads, offsets)
+        run: cargo test --locked -p victory-shader --lib -- bitcode::opt compare_tests sample_offsets_tests
       - name: Texture layouts (level ranges, page rectangles)
         run: cargo test --locked -p victory-formats --lib -- every_element_lies_in_its_levels_range page_rectangles_hold_each_element_once_in_its_page

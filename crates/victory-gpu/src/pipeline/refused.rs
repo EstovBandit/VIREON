@@ -187,6 +187,9 @@ struct Seen {
     keys: HashSet<String>,
     reasons: BTreeMap<String, u64>,
     untranslated: HashSet<String>,
+    /// Shaders that do not translate by what refused them (VIREON): the
+    /// instruction or the case, the first words of the translator's reason.
+    untranslated_why: BTreeMap<String, u64>,
     retried: u64,
     retry_made: u64,
     changed: bool,
@@ -200,6 +203,7 @@ fn seen<T>(f: impl FnOnce(&mut Seen) -> T) -> T {
         keys: HashSet::new(),
         reasons: BTreeMap::new(),
         untranslated: HashSet::new(),
+        untranslated_why: BTreeMap::new(),
         retried: 0,
         retry_made: 0,
         changed: false,
@@ -316,13 +320,26 @@ pub(crate) fn retry(
     retry_if(retry_on(), shaders, code, create)
 }
 
-/// A shader that does not translate, counted once by hash.
-pub(crate) fn untranslated(hash: &str) {
+/// A shader that does not translate, counted once by hash, and by what
+/// refused it (`why`, the translator's reason).
+pub(crate) fn untranslated(hash: &str, why: &str) {
     seen(|s| {
         if s.untranslated.insert(hash.to_owned()) {
+            *s.untranslated_why.entry(refusal_kind(why)).or_default() += 1;
             s.changed = true;
         }
     });
+}
+
+/// The part of a translator's reason that names what refused it: the text
+/// after its last "unsupported" marker, up to a parenthesis or the end, so
+/// that one instruction's refusals count together whatever the program.
+fn refusal_kind(why: &str) -> String {
+    let tail = why.rsplit("unsupported").next().unwrap_or(why);
+    let tail = tail.trim_start_matches([':', ' ']);
+    let cut = tail.find(['(', '\n']).unwrap_or(tail.len());
+    let kind = tail[..cut].trim();
+    if kind.is_empty() { why.chars().take(80).collect() } else { kind.chars().take(80).collect() }
 }
 
 /// The one line for a tester to send: refused pipelines by reason and the
@@ -335,17 +352,31 @@ pub(crate) fn summary(always: bool) {
         }
         s.changed = false;
         let reasons: Vec<String> = s.reasons.iter().map(|(r, n)| format!("{n} {r}")).collect();
-        Some((s.keys.len(), reasons.join("; "), s.untranslated.len(), s.retried, s.retry_made))
+        let mut why: Vec<(&String, &u64)> = s.untranslated_why.iter().collect();
+        why.sort_by(|a, b| b.1.cmp(a.1));
+        let why: Vec<String> = why.iter().take(12).map(|(r, n)| format!("{n} {r}")).collect();
+        Some((s.keys.len(), reasons.join("; "), s.untranslated.len(), s.retried, s.retry_made, why.join("; ")))
     });
-    if let Some((failed, reasons, untranslated, retried, retry_made)) = line {
+    if let Some((failed, reasons, untranslated, retried, retry_made, why)) = line {
         tracing::warn!(
             failed,
             untranslated,
             retried,
             retry_made,
-            "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate",
-            if reasons.is_empty() { "none" } else { &reasons }
+            "pipeline failures: {failed} host pipelines failed ({}), {untranslated} shaders do not translate ({})",
+            if reasons.is_empty() { "none" } else { &reasons },
+            if why.is_empty() { "none" } else { &why }
         );
+    }
+}
+
+#[cfg(test)]
+mod refusal_kind_tests {
+    #[test]
+    fn refusals_count_by_what_refused_them() {
+        assert_eq!(super::refusal_kind("shader 1a2b: unsupported: image_gather4_c (block 3)"), "image_gather4_c");
+        assert_eq!(super::refusal_kind("unsupported: a gather with implicit level"), "a gather with implicit level");
+        assert_eq!(super::refusal_kind("malformed container"), "malformed container");
     }
 }
 

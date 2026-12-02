@@ -2951,7 +2951,10 @@ fn off_elements(offset: u64, stride: u32, raw: bool, element: u64) -> bool {
 /// Whether `view` has a raw twin when its host slot is made ([`raw_twins`]):
 /// a buffer view or a constant buffer's.
 fn twinned(view: &View) -> bool {
-    matches!(view, View::Constant(..)) || view_elements(view).is_some()
+    matches!(view, View::Constant(..))
+        || view_elements(view).is_some()
+        // A sampler's comparison variant (VIREON, `crate::sampler::variants`).
+        || matches!(view, View::Sampler(_) | View::ConsoleSampler(_)) && crate::sampler::variants()
 }
 
 /// Whether views off their copy's elements get a copy of their own bytes. On by
@@ -3345,7 +3348,32 @@ impl HostHeap {
         } else {
             null_override.unwrap_or_else(victory_shader::emit::view_heap_limit)
         };
-        let raw = if sampler || null_override.is_some() {
+        // A sampler heap with comparison variants (VIREON): 2,048 samplers, the
+        // title's from 0, their comparison variants from `VARIANT_OFFSET` (the
+        // "raw twins" of the view heaps' way).
+        let variants = sampler && crate::sampler::variants() && null_override.is_none();
+        if variants && count > crate::sampler::VARIANT_OFFSET {
+            tracing::error!(
+                count,
+                most = crate::sampler::VARIANT_OFFSET,
+                "a sampler heap too large for comparison variants: comparison reads of its samplers read others (VICTORY_SAMPLER_VARIANTS=0 to turn them off)"
+            );
+        }
+        let variants = variants && count <= crate::sampler::VARIANT_OFFSET;
+        if sampler {
+            static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::info!(
+                    count,
+                    variants,
+                    fits = count <= crate::sampler::VARIANT_OFFSET,
+                    "a sampler heap (VIREON: comparison variants fit at most 1,024 title samplers; VICTORY_SAMPLER_VARIANTS)"
+                );
+            }
+        }
+        let raw = if variants {
+            crate::sampler::VARIANT_OFFSET
+        } else if sampler || null_override.is_some() {
             0
         } else {
             victory_shader::emit::raw_views()
@@ -3356,8 +3384,9 @@ impl HostHeap {
             dynamic_slots(count, null, requested_dynamic)
         };
         let (heap, count, size) = if null == 0 {
-            match make(count + extra) {
-                Ok(heap) => (heap, count, count + extra),
+            let total = if variants { 2 * crate::sampler::VARIANT_OFFSET } else { count + extra };
+            match make(total) {
+                Ok(heap) => (heap, count, total),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "no host descriptor heap");
                     return None;
@@ -7419,14 +7448,30 @@ fn make_twinned(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             };
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            use crate::sampler::{Variant, variant_of};
+            match twin.filter(|_| crate::sampler::variants()) {
+                // SAFETY: slots of our sampler heap: the plain one, then its comparison twin.
+                Some(twin) => unsafe {
+                    device.CreateSampler(&variant_of(&desc, Variant::Plain), at);
+                    device.CreateSampler(&variant_of(&desc, Variant::Comparison), twin);
+                },
+                // SAFETY: a slot of our sampler heap.
+                None => unsafe { device.CreateSampler(&desc, at) },
+            }
             Some(None)
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words, crate::sampler::aniso_point_mip(device));
-            // SAFETY: a slot of our sampler heap.
-            unsafe { device.CreateSampler(&desc, at) };
+            use crate::sampler::{Variant, console_as};
+            let aniso = crate::sampler::aniso_point_mip(device);
+            match twin.filter(|_| crate::sampler::variants()) {
+                // SAFETY: slots of our sampler heap: the plain one, then its comparison twin.
+                Some(twin) => unsafe {
+                    device.CreateSampler(&console_as(words, aniso, Variant::Plain), at);
+                    device.CreateSampler(&console_as(words, aniso, Variant::Comparison), twin);
+                },
+                // SAFETY: a slot of our sampler heap.
+                None => unsafe { device.CreateSampler(&crate::sampler::console(words, aniso), at) },
+            }
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
