@@ -181,6 +181,22 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
             }
         }
     }
+    // What the spikes coincide with (VIREON).
+    let spiky: Vec<&Trial> = trials.iter().filter(|t| t.stats.as_ref().is_some_and(|s| s.spike_with.is_some())).collect();
+    if !spiky.is_empty() {
+        let _ = writeln!(md, "\n## Frames over 50 ms, and what they had\n");
+        let _ = writeln!(md, "| Trial | Over 50 ms | With a pipeline made | With a BLAS build | With tile mappings |");
+        let _ = writeln!(md, "|---|---|---|---|---|");
+        for t in spiky {
+            let s = t.stats.as_ref().expect("stats");
+            let (w, a) = (s.spike_with.unwrap_or_default(), s.all_with.unwrap_or_default());
+            let _ = writeln!(
+                md,
+                "| {} | {} | {:.0} % (all frames {:.0} %) | {:.0} % ({:.0} %) | {:.0} % ({:.0} %) |",
+                t.tag, s.over_50, w[0], a[0], w[1], a[1], w[2], a[2]
+            );
+        }
+    }
     // The setups the runtime said, each once, and the trials of each (VIREON).
     let mut setups: Vec<(&str, Vec<&str>)> = Vec::new();
     for t in trials {
@@ -436,6 +452,28 @@ mod tests {
         assert!(md.contains("Pairs not counted: zeta-2/exact-2 (setups differ)."), "{md}");
         assert!(md.contains("| 100 % |"), "within 16.67 ms: {md}");
         assert!(md.contains("| 2.50 / 2.50 |") && md.contains("| 0.50 / 0.50 |"), "memory on the critical path: {md}");
+        assert!(!md.contains("## Frames over 50 ms"), "no spikes, no section: {md}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (VIREON) The frames over 50 ms are matched with what the CSV says happened in them.
+    #[test]
+    fn spikes_are_matched_with_pipelines_blas_builds_and_tile_mappings() {
+        let dir = dir("spikes");
+        set(&dir, Some("zeta"));
+        let mut c = String::from("frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms,mem_crit_ms,pipelines_made,blas_built,tile_maps\n");
+        let mut t = 0.0;
+        for i in 0..3000u32 {
+            // Every hundredth frame is a 60 ms spike with a pipeline made; every tenth has a BLAS build.
+            let spike = i % 100 == 50;
+            let ms = if spike { 60.0 } else { 16.0 };
+            t += ms;
+            c.push_str(&format!("{},{t:.3},{ms:.3},4000,{},{:.0},0.100,{},{},0\n", i + 1, i + 1, T0 + t, u32::from(spike), u32::from(i % 10 == 3)));
+        }
+        std::fs::write(dir.join("zeta-1.csv"), c).unwrap();
+        let md = std::fs::read_to_string(run(&dir, 10.0).unwrap()).unwrap();
+        assert!(md.contains("## Frames over 50 ms, and what they had"), "{md}");
+        assert!(md.contains("| 100 % (all frames 1 %) | 0 % (10 %) | 0 % (0 %) |"), "{md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

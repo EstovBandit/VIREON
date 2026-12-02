@@ -13943,6 +13943,9 @@ fn refresh_split_line(frames: f64) {
     if let Some(line) = crate::shadow::chains_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::hwrt::tables_line(frames) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = crate::draw::miss_line(frames) {
         tracing::info!("{line}");
     }
@@ -17310,8 +17313,15 @@ impl Meter {
         // The frame's memory work on the critical path ([`critical`]), taken
         // at every present, CSV or not.
         let mem_crit_ms = critical::frame_ms();
+        // What can make a frame a spike: pipelines made, BLAS builds, tile mappings, as
+        // running totals the CSV takes the differences of.
+        let events = [
+            crate::pipeline::library::MADE.load(Ordering::Relaxed),
+            crate::hwrt::blas_builds(),
+            crate::tiles::STATS[6].load(Ordering::Relaxed),
+        ];
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn(), mem_crit_ms)
+            && let Err(error) = log.present(now, crate::draw::drawn(), mem_crit_ms, events)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;

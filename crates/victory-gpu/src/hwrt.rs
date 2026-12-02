@@ -1819,6 +1819,35 @@ unsafe impl Send for HwRtManager {}
 unsafe impl Sync for HwRtManager {}
 
 static STATS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+
+/// BLAS builds and refits since the start (VIREON: the frame CSV's `blas_built` column, for
+/// matching the worst frames with structure builds).
+pub(crate) fn blas_builds() -> u64 {
+    STATS[0].load(Ordering::Relaxed) + STATS[1].load(Ordering::Relaxed)
+}
+
+/// The BLAS address tables TLAS builds upload (VIREON, review 2026-12-03): tables filled,
+/// those made anew (the map's version or the capacity changed), and bytes uploaded, since the
+/// last frame account. Filled without being made anew, a table is the same bytes as the build
+/// before it: those builds could share one immutable table version on the card.
+static TABLES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`TABLES`] as a line of the frame account, `None` without TLAS builds.
+pub(crate) fn tables_line(frames: f64) -> Option<String> {
+    let [filled, made, bytes] = std::array::from_fn(|i| TABLES[i].swap(0, Ordering::Relaxed));
+    if filled == 0 {
+        return None;
+    }
+    let per = |n: u64| n as f64 / frames;
+    Some(format!(
+        "hardware RT BLAS tables per frame (VIREON): {:.1} filled for TLAS builds, {:.1} made anew, {:.0} KB uploaded; {:.1} \
+         were the same bytes as the build before (could share one table version)",
+        per(filled),
+        per(made),
+        per(bytes) / 1024.0,
+        per(filled - made)
+    ))
+}
 // 0: blas_builds, 1: blas_refits, 2: tlas_builds, 3: rehydrates, 4: copies,
 // 5: evictions, 6: tlas_hits, 7: tlas_misses, 8: decoded_quant24_vbs,
 // 9: decoded_meshlet_ibs, 10: blas_update_fallbacks, 11: blas_waves,
@@ -2556,11 +2585,14 @@ impl HwRtManager {
     fn fill_blas_table(&self, cap: u32, dst_ptr: *mut [u64; 2]) -> Arc<BlasRefs> {
         let ver = self.as_map_version.load(Ordering::Acquire);
         let mut cached = self.blas_table.lock().unwrap_or_else(|e| e.into_inner());
+        TABLES[0].fetch_add(1, Ordering::Relaxed);
+        TABLES[2].fetch_add(u64::from(cap) * 16, Ordering::Relaxed);
         if cached.version != ver
             || cached.cap != cap
             || cached.entries.len() != cap as usize
             || cached.refs.is_none()
         {
+            TABLES[1].fetch_add(1, Ordering::Relaxed);
             // Those waiting for their build, and those evicted (#3706):
             // host address 0, masked; an evicted one named is marked, and
             // built again.
