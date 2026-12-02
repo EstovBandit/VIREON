@@ -114,7 +114,7 @@ pub(crate) enum Key {
 }
 
 impl Key {
-    fn overlaps(self, other: Key) -> bool {
+    pub(crate) fn overlaps(self, other: Key) -> bool {
         match (self, other) {
             (Key::Range(a, b), Key::Range(c, d)) => a < d && c < b,
             (Key::Texture(a), Key::Texture(b)) => a == b,

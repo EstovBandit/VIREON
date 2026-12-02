@@ -746,6 +746,8 @@ pub(crate) struct State {
     pub(crate) root_binds: [u64; 2],
     /// `VICTORY_BARRIER_STATS`: the title's waits and dispatches in this list.
     pub(crate) bar: crate::barstat::Track,
+    /// `VICTORY_UAV_DEFER`: the title's full wait deferred to this list's next work (VIREON).
+    pub(crate) defer: crate::uavdefer::Defer,
 }
 
 impl Drop for State {
@@ -5268,6 +5270,16 @@ impl State {
         if self.sky_miss_left_out(p) {
             return;
         }
+        // `VICTORY_UAV_DEFER`: a full wait of the title's pending since the last work is
+        // recorded here, before anything of this dispatch, or left out if what it touches is
+        // known and nothing of it was written since the last recorded wait.
+        let deferring = crate::uavdefer::active();
+        let touched = if deferring { Some(self.barstat_access(p, true)) } else { None };
+        if let Some(touched) = &touched
+            && self.defer.at_dispatch(touched.as_ref())
+        {
+            crate::list::record_full_wait(list);
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -5328,6 +5340,7 @@ impl State {
         }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        let mut more = false;
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
@@ -5335,8 +5348,13 @@ impl State {
         {
             self.host_pipeline = 0;
             self.host_roots[1] = 0;
+            more = true;
         }
+        more |= list.twins_written();
         self.finish_depth_writes(list);
+        if let Some(touched) = touched {
+            self.defer.after_dispatch(touched, more);
+        }
     }
 
     /// Which surfaces a dispatch of the reflections' miss program (`CS_RayMiss`) is of: its first

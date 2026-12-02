@@ -387,6 +387,31 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "shadow.rs default_card_limits_mb, VICTORY_CARD_BUFFERS_MB",
     },
     Experiment {
+        id: "uav_defer",
+        title: "Skip GPU drains that provably wait for nothing",
+        switches: &[("VICTORY_UAV_DEFER", "1")],
+        risk: Risk::High,
+        what: "Each of the game's full waits for shader writes drains the whole card. This records each wait at \
+               the next command instead, and leaves it out when that command is a compute pass that provably \
+               touches nothing written since the last wait. Anything not understood (a draw, a copy, an indirect \
+               execution, bindings it cannot read) keeps the wait. New in VIREON, not yet run in the game: \
+               if anything flickers, renders wrong or the game hangs, turn it off. The log's \"deferred GPU \
+               waits\" line says how many were left out.",
+        source: "VIREON; uavdefer.rs, list/thin.rs translate",
+    },
+    Experiment {
+        id: "gpu_resident",
+        title: "Keep GPU-only buffer writes on the card",
+        switches: &[("VICTORY_UNIFIED_BACK", "coherent,cpu-only,unknown"), ("VICTORY_UNIFIED_STATS", "1")],
+        risk: Risk::High,
+        what: "What shaders write to memory the game gave GPU-only protection (skinned geometry and the like) \
+               stays on the card: no compare, fetch or copy back into game memory for it. The 2026-12-02 log \
+               had 381 compare passes and about 10 ms of copy-back a frame. Coherent and CPU memory keep the \
+               coherent path. If something the CPU reads goes stale (physics, culling, missing geometry), turn \
+               it off.",
+        source: "VIREON review 2026-12-03 section 4; shadow.rs unified_back",
+    },
+    Experiment {
         id: "narrow_barriers",
         title: "Narrow GPU barriers",
         switches: &[("VICTORY_NARROW_BARRIERS", "1")],
@@ -425,19 +450,22 @@ pub enum Preset {
     Nexus,
     /// VIREON: the speed candidates from the 2026-12-02 gameplay log, untested in the game.
     Speed,
+    /// VIREON: Speed and the two riskier GPU-side candidates.
+    SpeedPlus,
     /// VIREON: the shipped settings with the GPU profile, for one measuring run.
     Profile,
     Custom,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 6] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Speed, Preset::Profile, Preset::Custom];
+    pub const ALL: [Preset; 7] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Speed, Preset::SpeedPlus, Preset::Profile, Preset::Custom];
     pub fn label(self) -> &'static str {
         match self {
             Preset::Shipped => "Shipped",
             Preset::Steady => "Steady",
             Preset::Nexus => "NEXUS",
             Preset::Speed => "Speed (untested)",
+            Preset::SpeedPlus => "Speed+ (risky)",
             Preset::Profile => "GPU profile",
             Preset::Custom => "Custom",
         }
@@ -453,6 +481,9 @@ impl Preset {
                               across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
                               runs. None run in the game yet: compare with Steady on the same drive, and drop the one \
                               that breaks the picture.",
+            Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + GPU-only buffer writes kept on \
+                                  the card. The two biggest GPU-side candidates, and the riskiest: try after Speed \
+                                  holds, and drop one at a time if the picture breaks.",
             Preset::Profile => "Shipped + the GPU profile: which passes take the card's time, and how many full GPU \
                                 drains the game's barriers cost. For one measuring run; send the log.",
             Preset::Custom => "Pick experiments one by one below.",
@@ -465,6 +496,17 @@ impl Preset {
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
             Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
             Preset::Speed => &["pipeline_wait", "cache_refusals", "nested_split", "card_buffers_more", "narrow_barriers", "exact_runs"],
+            Preset::SpeedPlus => &[
+                "pipeline_wait",
+                "cache_refusals",
+                "nested_split",
+                "card_buffers_more",
+                "narrow_barriers",
+                "exact_runs",
+                "uav_defer",
+                "gpu_resident",
+                "gpu_profile",
+            ],
             Preset::Profile => &["gpu_profile"],
         }
     }

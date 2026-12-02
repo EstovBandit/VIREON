@@ -13946,6 +13946,9 @@ fn refresh_split_line(frames: f64) {
     if let Some(line) = crate::hwrt::tables_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::uavdefer::line(frames) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = crate::draw::miss_line(frames) {
         tracing::info!("{line}");
     }

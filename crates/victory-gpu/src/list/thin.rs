@@ -1037,6 +1037,10 @@ impl Drop for Quiet {
 /// closed it. Once `left` says so only what must not be lost is done.
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
+    // `VICTORY_UAV_DEFER`: this thread makes a written-down list; a wait deferred is recorded
+    // before the next work other than a direct dispatch, and at the end of these calls.
+    let _making = crate::uavdefer::on().then(crate::uavdefer::Making::enter);
+    let defer = crate::uavdefer::on();
     let mut skip = left();
     let share = super::wait_share();
     let _quiet = share.then(|| {
@@ -1060,6 +1064,9 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             continue;
         }
         if op == EXTERNAL {
+            if defer {
+                super::defer_flush(list);
+            }
             // SAFETY: made by `put_external`, named once.
             let work = *unsafe { Box::from_raw(w[0] as *mut super::External) };
             if share {
@@ -1076,6 +1083,16 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if share && !binds_only(op) && !waits(op) {
             super::QUIET.set(Some(0));
+        }
+        // (Barrier groups go in as they are: a wait deferred goes before them. Legacy barriers
+        // and syncs decide inside, `super::barrier`, `super::sync`.)
+        if defer
+            && !binds_only(op)
+            && (!waits(op) || op == BARRIER_GROUPS)
+            && op != Plain::DISPATCH as u64
+            && op != Plain::DISPATCH_X as u64
+        {
+            super::defer_flush(list);
         }
         if run_plain(op, list, w) {
             continue;
@@ -1162,6 +1179,11 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+    }
+    // (A wait deferred at the end of a part of a list goes in before the next part's calls; after
+    // a close nothing is pending, the close was other work.)
+    if defer && !closed {
+        super::defer_flush(list);
     }
     (calls, closed)
 }

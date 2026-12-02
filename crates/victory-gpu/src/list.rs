@@ -1113,6 +1113,42 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Records an unordered access barrier on every resource on `list` (the
+/// title's full wait, `crate::uavdefer`).
+#[cfg(windows)]
+pub(crate) fn record_full_wait(list: &crate::host::HostList) {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+    // SAFETY: the same layout; no resource named.
+    let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
+    // SAFETY: an open list.
+    unsafe { crate::barstat::rb(&list.list, &[barrier]) };
+}
+
+/// `VICTORY_UAV_DEFER`: work other than a direct dispatch is about to be
+/// recorded on the title list `this`: its deferred full wait goes first.
+#[cfg(windows)]
+pub(crate) fn defer_flush(this: This) {
+    if !crate::uavdefer::active() {
+        return;
+    }
+    with_state(this, |list, state| {
+        if state.defer.other_work() {
+            record_full_wait(list);
+        }
+    });
+}
+
+/// `VICTORY_UAV_DEFER`: the title's full wait on `this` is deferred
+/// ([`crate::uavdefer`]) instead of recorded now; whether it was.
+#[cfg(windows)]
+fn defer_wait(this: This) -> bool {
+    if !crate::uavdefer::active() {
+        return false;
+    }
+    with_state(this, |_, state| state.defer.wait());
+    true
+}
+
 /// Whether a full wait recorded now in the title list `this` has anything
 /// to wait for (`crate::draw::State::wait_needed`).
 #[cfg(windows)]
@@ -1258,6 +1294,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        // `VICTORY_UAV_DEFER`: a call with barriers other than full waits (transitions, aliasing,
+        // waits on named resources) is other work: a deferred wait goes before it.
+        if barriers.iter().any(|b| !(b.kind == 2 && b.first.is_null())) {
+            defer_flush(this);
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
         let on_buffers = barriers.iter().any(|b| {
@@ -1376,7 +1417,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     need_global = true;
                 }
             }
-            if need_global {
+            if need_global && !defer_wait(this) {
                 host.push(UAV_BARRIER);
                 crate::host::place::NARROW_STATS[6].fetch_add(1, Relaxed);
                 #[cfg(feature = "diagnostics")]
@@ -1393,7 +1434,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                 .collect();
             let (kept, all) = uav_waits(this, list, &mut host, on_buffers);
             host.truncate(kept);
-            if all {
+            // (Kept full waits of the call itself, `kind == 2` and no resource, defer too.)
+            let full_in_call = host.iter().any(|b| b.kind == 2 && b.first.is_null());
+            if (all || full_in_call) && crate::uavdefer::active() && host.iter().all(|b| b.kind == 2 && b.first.is_null()) {
+                host.clear();
+                defer_wait(this);
+            } else if all {
                 host.push(UAV_BARRIER);
             }
             submit(&host);
@@ -2807,7 +2853,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
                 crate::host::place::NARROW_STATS[8].fetch_add(1, Relaxed);
             }
             title_wait(this, true);
-            if wait_needed(this) && !wait_shared(list) {
+            if wait_needed(this) && !wait_shared(list) && !defer_wait(this) {
                 // SAFETY: the same layout; no resource named.
                 let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
                 // SAFETY: an open list.
