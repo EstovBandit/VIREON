@@ -1452,7 +1452,7 @@ pub(crate) struct HostTexture {
     pub(crate) holds: std::sync::Arc<Holds>,
     /// The subresources the host GPU's copies and resolves wrote, recorded
     /// and submitted (`crate::texture::GpuWritten`, `VICTORY_KEEP_GPU_WRITTEN`).
-    pub(crate) gpu_written: crate::texture::GpuWritten,
+    pub(crate) gpu_written: std::sync::Arc<crate::texture::GpuWritten>,
     /// Who makes its first upload (`crate::texture::ahead`).
     pub(crate) ahead: std::sync::atomic::AtomicU8,
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
@@ -5010,7 +5010,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
-            gpu_written: crate::texture::GpuWritten::of(&desc),
+            gpu_written: std::sync::Arc::new(crate::texture::GpuWritten::of(&desc)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,
@@ -5041,7 +5041,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
-            gpu_written: crate::texture::GpuWritten::of(&desc),
+            gpu_written: std::sync::Arc::new(crate::texture::GpuWritten::of(&desc)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: Some(footprint),
@@ -5070,7 +5070,7 @@ impl HostTexture {
             serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
             grown: Default::default(),
             holds: Default::default(),
-            gpu_written: crate::texture::GpuWritten::of(&desc),
+            gpu_written: std::sync::Arc::new(crate::texture::GpuWritten::of(&desc)),
             ahead: crate::texture::ahead::fresh(),
             flags,
             aliased_rt: None,

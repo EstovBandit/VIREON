@@ -97,6 +97,12 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// The host copy's writers ([`GpuWritten`], VIREON): the parts the GPU
+    /// wrote whole are not detiled, and the parts left out at the last
+    /// detiling (a bit each, the first 64), which a refresh reads again once
+    /// one of them is needed.
+    owner: Arc<GpuWritten>,
+    skipped: AtomicU64,
     /// Detiled on the card (`crate::gpudetile`, `VICTORY_GPU_DETILE`):
     /// `buffer` then holds the title's bytes as they lie in its memory
     /// (and the levels' mask and the pattern tables after them), and this
@@ -1415,7 +1421,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize, owned: Vec::new() });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize, plans: Vec::new() });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1536,11 +1542,10 @@ pub(crate) struct PreludeUpload {
     /// The title's texture, for the check at submission that the host has
     /// not written it since the list was recorded ([`host_written`]).
     resource: usize,
-    /// Per part of the staging buffer, what lists submitted before its own
-    /// copied into it ([`GpuWritten`]; set by
-    /// [`PreludeUpload::finish_refresh`]): a part owned whole is left out,
-    /// one owned in rectangles is uploaded around them.
-    owned: Vec<Owned>,
+    /// Per part of the staging buffer, what the upload brings of it
+    /// ([`GpuWritten::plan_parts`], set by [`PreludeUpload::finish_refresh`]):
+    /// all of it (also when nothing was planned), nothing, or boxes.
+    plans: Vec<Upload>,
 }
 
 /// `VICTORY_KEEP_GPU_WRITTEN` (on by default; `0`: off, the whole texture as
@@ -1574,93 +1579,241 @@ pub(crate) enum Written {
     Unresolved,
 }
 
-/// What lists' copies and resolves write of a host copy on the host GPU, by
-/// subresource: title memory never has those bytes (on the console the GPU
-/// wrote that memory itself), so an upload from title memory over them puts
-/// back whatever the memory held before.
+use std::sync::atomic::AtomicU64;
+use vireon_nexus::owner::{Rect, RectSet, Touched, Upload, Writers};
+
+/// Who last wrote each part of a host copy's subresources: the host GPU's
+/// copies and resolves (title memory never has those bytes: on the console
+/// the GPU wrote that memory itself, so an upload from title memory over
+/// them puts back whatever the memory held before), or the title's CPU.
 ///
-/// Lists are recorded on many threads and submitted in the title's order, so
-/// there are two times to know it at. When a list asks for an upload
-/// ([`upload_from`]) the copies recorded so far are known. When a list is
-/// submitted the copies of the lists submitted before it are known, and
-/// those are the ones that run before its upload would: the upload leaves
-/// what they wrote out ([`PreludeUpload::finish_refresh`]).
+/// Lists are recorded on many threads and submitted in the title's order:
+/// what a list's copies write counts from its submission on
+/// ([`GpuWritten::submit`]), for the uploads of the lists submitted after it
+/// ([`PreludeUpload::finish_refresh`]).
 ///
-/// VIREON, after lobomfz/VIctory-xmem's: subresources past the 64th are told
-/// apart too (the words are made at the first copy, as many as the texture
-/// has); a copy into part of a level keeps that part only, as rectangles,
-/// and the upload brings the rest of the level around them; a copy whose
-/// place is unknown leaves the texture on the whole-texture rule; and the
-/// rest of a level written in part is uploaded only once the title writes
-/// that level after the copy's submission ([`PreludeUpload::rewritten_around`]).
+/// VIREON, review 2026-12-03 (the model is `vireon_nexus::owner`): every
+/// subresource keeps its own writers. The GPU's are disjoint rectangles,
+/// each with the write-watch asking current when its list was submitted;
+/// the same rectangle written again replaces itself (4,096 submissions of
+/// one block are one rectangle, not 4,096 entries cloned at every refresh).
+/// The CPU's are the pages the write watch found written, mapped to the
+/// level's blocks through its layout: blocks the CPU wrote since the last
+/// upload and the GPU does not cover are uploaded, in boxes; blocks under
+/// the GPU's rectangles stay the GPU's, also when a page written later
+/// holds them (a page cannot tell which of its blocks the CPU wrote:
+/// counted as ambiguous). Before, one "owned since" epoch for the whole
+/// texture moved with every submitted copy, so a GPU write into another
+/// level made a CPU write into this one look older than its GPU data, and
+/// the change was lost.
+///
+/// What the recorded copies wrote before submission is not kept here any
+/// more: its one reader (the early whole-texture check in [`upload_from`])
+/// is answered by the submitted coverage alone (what is recorded but not
+/// submitted is no reason to leave an upload out).
 pub(crate) struct GpuWritten {
-    /// Per 64 subresources: those whole ones recorded copies write, and
-    /// those of submitted lists. Made at the first copy.
-    words: std::sync::OnceLock<Box<[(AtomicU64, AtomicU64)]>>,
-    /// Subresources written in part: per subresource, the rectangles of
-    /// recorded copies and of submitted ones.
-    parts: Mutex<std::collections::BTreeMap<u32, (Vec<[u32; 4]>, Vec<[u32; 4]>)>>,
+    subs: Mutex<std::collections::BTreeMap<u32, SubWriters>>,
     /// A copy whose place was not known was recorded ([`Written::Unresolved`]).
     unresolved: std::sync::atomic::AtomicBool,
     /// Whether any copy was recorded.
     any: std::sync::atomic::AtomicBool,
-    /// The write-watch asking current when a copy's list was last submitted
-    /// (`crate::watch::asking_now`): title writes after it are newer than
-    /// what the copies wrote.
-    owned_at: AtomicU64,
-    /// The first level from which on every level of every layer is written
-    /// whole by recorded copies; `levels`: none.
-    whole_from: std::sync::atomic::AtomicU32,
     /// The levels of a layer and the layers (a volume's slices are one):
     /// level `l` of layer `a` is subresource `a * levels + l`.
     levels: u32,
     layers: u32,
-    /// Level 0's size in texels, for telling a rectangle that covers its
-    /// level from one that does not.
+    /// Level 0's size in texels.
     size: (u32, u32),
 }
 
-use std::sync::atomic::AtomicU64;
+/// One host subresource's writers, and its level's blocks by page of title
+/// memory (made the first time a written page has to be placed, for the
+/// memory it was made for).
+#[derive(Default)]
+struct SubWriters {
+    writers: Writers,
+    pages: Option<(usize, Arc<Vec<(u64, [u32; 4])>>)>,
+}
 
 /// What one list's copies record into one host copy, given back to it when
-/// the list is submitted ([`GpuWritten::submit`]).
+/// the list is submitted ([`GpuWritten::submit`]): joined, so the same
+/// block copied many times by one list is one rectangle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Recorded {
-    /// Whole subresources: word index and bits.
-    words: Vec<(usize, u64)>,
-    /// Parts of subresources.
-    rects: Vec<(u32, [u32; 4])>,
+    /// Every subresource (a whole-resource copy).
+    all: bool,
+    whole: std::collections::BTreeSet<u32>,
+    rects: std::collections::BTreeMap<u32, RectSet>,
 }
 
 impl Recorded {
     fn is_empty(&self) -> bool {
-        self.words.is_empty() && self.rects.is_empty()
+        !self.all && self.whole.is_empty() && self.rects.is_empty()
     }
 
     /// Joins `other` into this one.
     pub(crate) fn join(&mut self, other: Recorded) {
-        for (w, bits) in other.words {
-            match self.words.iter_mut().find(|e| e.0 == w) {
-                Some(e) => e.1 |= bits,
-                None => self.words.push((w, bits)),
+        self.all |= other.all;
+        self.whole.extend(other.whole);
+        for (sub, set) in other.rects {
+            let mine = self.rects.entry(sub).or_default();
+            for r in set.rects() {
+                mine.insert(r);
             }
         }
-        self.rects.extend(other.rects);
     }
+
+    /// Entries held (whole subresources and rectangles).
+    #[cfg(test)]
+    fn entries(&self) -> usize {
+        usize::from(self.all) + self.whole.len() + self.rects.values().map(RectSet::len).sum::<usize>()
+    }
+}
+
+/// Ownership counters since the last frame account (VIREON): parts planned,
+/// microseconds planning on the submitting thread, ambiguous texels kept as
+/// the GPU's, parts left out whole, parts uploaded in boxes, upload bytes
+/// left out, page maps made, their microseconds, parts no page answer was
+/// had for (kept as the GPU's), claims ended by a remap, detile bytes left
+/// out, refresh bytes (read and hash) left out.
+pub(crate) static OWNERSHIP: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+
+/// The ownership counters as a line of the frame account, `None` if nothing
+/// was planned.
+pub(crate) fn ownership_line(frames: f64) -> Option<String> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: [u64; 12] = std::array::from_fn(|i| OWNERSHIP[i].swap(0, Relaxed));
+    if v.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let per = |n: u64| n as f64 / frames;
+    Some(format!(
+        "texture ownership per frame (VIREON; VICTORY_KEEP_GPU_WRITTEN): {:.1} parts planned in {:.3} ms on the submitting \
+         thread; {:.1} left out as the GPU's, {:.1} uploaded in boxes around it; bytes left out: {:.2} MB upload, {:.2} MB \
+         detile, {:.2} MB read and hash; {:.0} ambiguous texels kept as the GPU's; {:.2} page maps made ({:.3} ms); {:.2} \
+         parts unanswered by the write watch (kept); {:.2} claims ended by a remap",
+        per(v[0]),
+        per(v[1]) / 1e3,
+        per(v[3]),
+        per(v[4]),
+        per(v[5]) / 1048576.0,
+        per(v[10]) / 1048576.0,
+        per(v[11]) / 1048576.0,
+        per(v[2]),
+        per(v[6]),
+        per(v[7]) / 1e3,
+        per(v[8]),
+        per(v[9]),
+    ))
+}
+
+/// Title memory the runtime mapped again, with the asking current then
+/// (VIREON): a GPU write into a texture there is no longer what its memory
+/// stands for. The last [`REMAPS_KEPT`]; `floor` is the newest asking
+/// dropped from them (nothing is known of remaps up to it).
+struct Remaps {
+    at: std::collections::VecDeque<(usize, usize, u64)>,
+    floor: u64,
+}
+
+const REMAPS_KEPT: usize = 4096;
+
+static REMAPS: Mutex<Remaps> = Mutex::new(Remaps { at: std::collections::VecDeque::new(), floor: 0 });
+
+/// The runtime mapped `[at, at + len)` of title memory again
+/// (`crate::watch::title_memory_remapped`, `title_memory_unmapping`).
+pub(crate) fn memory_remapped(at: usize, len: usize) {
+    memory_remapped_at(at, len, crate::watch::asking_now());
+}
+
+fn memory_remapped_at(at: usize, len: usize, now: u64) {
+    if len == 0 {
+        return;
+    }
+    let mut r = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if r.at.len() == REMAPS_KEPT
+        && let Some((_, _, dropped)) = r.at.pop_front()
+    {
+        r.floor = r.floor.max(dropped);
+    }
+    r.at.push_back((at, at.saturating_add(len), now));
+}
+
+/// The newest asking after `since` at which `[start, end)` was mapped again:
+/// `Some(asking)`, or `None` if none was kept (also when remaps older than
+/// the kept ones might have been: then nothing is known, and the GPU's
+/// writes stay).
+fn remapped_after(start: usize, end: usize, since: u64) -> Option<u64> {
+    let r = REMAPS.lock().unwrap_or_else(|e| e.into_inner());
+    r.at.iter().filter(|&&(a, b, at)| at > since && a < end && start < b).map(|&(_, _, at)| at).max()
+}
+
+/// What [`GpuWritten::plan_parts`] needs of the title memory a part is read
+/// from: where the level lies and which of its blocks the write watch found
+/// written. Production: [`StagingPages`]; the tests give their own.
+pub(crate) trait TitlePages {
+    /// The level's bytes in title memory (`None`: no single run, a 3D
+    /// texture's).
+    fn level_range(&self, layer: u32, mip: u32) -> Option<(usize, usize)>;
+    /// The pages of `[start, end)` written since tracking began, with the
+    /// asking that last found each (`None`: the memory is not write-watched).
+    fn written(&self, start: usize, end: usize) -> Option<Vec<(u64, u64)>>;
+    /// The level's elements by page, for the memory at `start` (see
+    /// `victory_formats::texture::Layout::page_rects`).
+    fn page_rects(&self, layer: u32, mip: u32, start: usize) -> Option<Vec<(u64, [u32; 4])>>;
+    /// Texels per element side (4 for block compression).
+    fn block(&self) -> u32;
+    /// The write-watch page.
+    fn page(&self) -> u64;
+}
+
+/// [`TitlePages`] of a staging buffer's texture.
+struct StagingPages<'a>(&'a Staging);
+
+impl TitlePages for StagingPages<'_> {
+    fn level_range(&self, layer: u32, mip: u32) -> Option<(usize, usize)> {
+        let start = self.0.memory as usize;
+        self.0.layout.level_range(layer, mip).map(|r| (start + r.start as usize, start + r.end as usize))
+    }
+
+    fn written(&self, start: usize, end: usize) -> Option<Vec<(u64, u64)>> {
+        crate::watch::writes(start, end, false).map(|(_, pages)| pages.into_iter().map(|(p, at)| (p as u64, at)).collect())
+    }
+
+    fn page_rects(&self, layer: u32, mip: u32, start: usize) -> Option<Vec<(u64, [u32; 4])>> {
+        self.0.layout.page_rects(layer, mip, start as u64, self.page())
+    }
+
+    fn block(&self) -> u32 {
+        self.0.layout.desc.block.max(1)
+    }
+
+    fn page(&self) -> u64 {
+        crate::watch::PAGE as u64
+    }
+}
+
+/// [`GpuWritten::plan_parts`]'s tally, for [`OWNERSHIP`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlanTally {
+    pub(crate) planned: u64,
+    pub(crate) ambiguous: u64,
+    pub(crate) page_maps: u64,
+    pub(crate) page_map_us: u64,
+    pub(crate) unanswered: u64,
+    pub(crate) remapped: u64,
+    /// A part left out of the last detiling is needed: kept back for this
+    /// submission, read again by the next refresh.
+    pub(crate) stale: u64,
 }
 
 impl GpuWritten {
     /// Of a host texture described by `d`, with nothing written.
     pub(crate) fn of(d: &D3D12_RESOURCE_DESC) -> GpuWritten {
-        let levels = u32::from(d.MipLevels).max(1);
         GpuWritten {
-            words: std::sync::OnceLock::new(),
-            parts: Mutex::new(Default::default()),
+            subs: Mutex::new(Default::default()),
             unresolved: Default::default(),
             any: Default::default(),
-            owned_at: AtomicU64::new(0),
-            whole_from: std::sync::atomic::AtomicU32::new(levels),
-            levels,
+            levels: u32::from(d.MipLevels).max(1),
             layers: if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) },
             size: (u32::try_from(d.Width).unwrap_or(u32::MAX), d.Height.max(1)),
         }
@@ -1668,10 +1821,6 @@ impl GpuWritten {
 
     fn count(&self) -> u32 {
         self.levels * self.layers
-    }
-
-    fn words(&self) -> &[(AtomicU64, AtomicU64)] {
-        self.words.get_or_init(|| (0..self.count().div_ceil(64)).map(|_| Default::default()).collect())
     }
 
     /// The size in texels of host subresource `sub`'s level.
@@ -1690,175 +1839,222 @@ impl GpuWritten {
     pub(crate) fn record(&self, written: Written) -> Recorded {
         use std::sync::atomic::Ordering::Relaxed;
         let mut out = Recorded::default();
-        let whole_sub = |sub: u32, out: &mut Recorded| {
-            out.words.push(((sub / 64) as usize, 1u64 << (sub % 64)));
-        };
         match written {
             Written::Unresolved => {
                 self.unresolved.store(true, Relaxed);
                 self.any.store(true, Relaxed);
                 return out;
             }
-            Written::Whole => (0..self.count()).for_each(|sub| whole_sub(sub, &mut out)),
-            Written::Region { sub, .. } if sub >= self.count() => {
-                // Another plane's (a planar format's second): uploads bring plane 0 only.
-                return out;
+            Written::Whole => out.all = true,
+            // Another plane's (a planar format's second): uploads bring plane 0 only.
+            Written::Region { sub, .. } if sub >= self.count() => return out,
+            Written::Region { sub, rect: None } => {
+                out.whole.insert(sub);
             }
-            Written::Region { sub, rect: None } => whole_sub(sub, &mut out),
             Written::Region { sub, rect: Some(r) } => {
                 let (w, h) = self.level_size(sub);
                 let r = [r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h)];
                 if r[0] == 0 && r[1] == 0 && r[2] >= w && r[3] >= h {
-                    whole_sub(sub, &mut out);
+                    out.whole.insert(sub);
                 } else if r[0] < r[2] && r[1] < r[3] {
-                    out.rects.push((sub, r));
+                    out.rects.entry(sub).or_default().insert(r);
                 }
             }
         }
-        // Join the words of one index.
-        let mut joined = Recorded::default();
-        joined.join(Recorded { words: out.words, rects: out.rects });
-        let words = self.words();
-        let mut grew = false;
-        for &(w, bits) in &joined.words {
-            let before = words[w].0.fetch_or(bits, Relaxed);
-            grew |= before | bits != before;
-        }
-        if !joined.rects.is_empty() {
-            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
-            for &(sub, r) in &joined.rects {
-                parts.entry(sub).or_default().0.push(r);
-            }
-        }
-        if grew {
-            let mut from = self.levels;
-            while from > 0 && (0..self.layers).all(|a| self.recorded_whole(a * self.levels + from - 1)) {
-                from -= 1;
-            }
-            // (Bits are only added, so the least any thread found holds.)
-            self.whole_from.fetch_min(from, Relaxed);
-        }
-        if !joined.is_empty() {
+        if !out.is_empty() {
             self.any.store(true, Relaxed);
         }
-        joined
+        out
     }
 
-    fn recorded_whole(&self, sub: u32) -> bool {
-        self.words.get().is_some_and(|w| w[(sub / 64) as usize].0.load(std::sync::atomic::Ordering::Relaxed) & 1 << (sub % 64) != 0)
-    }
-
-    fn submitted_whole(&self, sub: u32) -> bool {
-        self.words.get().is_some_and(|w| w[(sub / 64) as usize].1.load(std::sync::atomic::Ordering::Relaxed) & 1 << (sub % 64) != 0)
-    }
-
-    /// The list that recorded `written` ([`GpuWritten::record`]) is submitted.
+    /// The list that recorded `written` ([`GpuWritten::record`]) is submitted:
+    /// what it writes is the GPU's from the asking current now on.
     pub(crate) fn submit(&self, written: &Recorded) {
-        use std::sync::atomic::Ordering::Relaxed;
         if written.is_empty() {
             return;
         }
-        let words = self.words();
-        for &(w, bits) in &written.words {
-            words[w].1.fetch_or(bits, Relaxed);
-        }
-        if !written.rects.is_empty() {
-            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
-            for &(sub, r) in &written.rects {
-                parts.entry(sub).or_default().1.push(r);
-            }
-        }
-        self.owned_at.store(crate::watch::asking_now(), Relaxed);
+        self.submit_at(written, crate::watch::asking_now());
     }
 
-    /// What of `count` subresources from `first` on lists submitted so far
-    /// wrote: per subresource, nothing, all of it, or rectangles of it.
-    fn submitted_of(&self, first: u32, count: usize) -> Vec<Owned> {
-        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
-        (0..count as u32)
-            .map(|i| first + i)
-            .map(|sub| {
-                if sub >= self.count() {
-                    Owned::None
-                } else if self.submitted_whole(sub) {
-                    Owned::Whole
-                } else {
-                    match parts.get(&sub).filter(|p| !p.1.is_empty()) {
-                        Some(p) => Owned::Rects(p.1.clone()),
-                        None => Owned::None,
-                    }
+    fn submit_at(&self, written: &Recorded, epoch: u64) {
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = |sub: u32, subs: &mut std::collections::BTreeMap<u32, SubWriters>| {
+            let (w, h) = self.level_size(sub);
+            subs.entry(sub).or_default().writers.gpu_wrote([0, 0, w, h], epoch, (w, h));
+        };
+        if written.all {
+            (0..self.count()).for_each(|sub| whole(sub, &mut subs));
+        }
+        for &sub in &written.whole {
+            whole(sub, &mut subs);
+        }
+        for (&sub, set) in &written.rects {
+            let size = self.level_size(sub);
+            let at = subs.entry(sub).or_default();
+            for r in set.rects() {
+                at.writers.gpu_wrote(r, epoch, size);
+            }
+        }
+    }
+
+    /// Whether submitted copies wrote host subresource `sub` whole.
+    fn whole(&self, sub: u32) -> bool {
+        let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        subs.get(&sub).is_some_and(|s| s.writers.gpu.whole(self.level_size(sub)))
+    }
+
+    /// The parts of a staging buffer that submitted copies wrote whole (a bit
+    /// each, the first 64): no upload brings them, so they need not be
+    /// detiled. `part` gives a part's host subresource.
+    fn whole_parts(&self, parts: usize, part: impl Fn(usize) -> u32) -> u64 {
+        let subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        (0..parts.min(64)).fold(0, |mask, i| {
+            let sub = part(i);
+            let whole = subs.get(&sub).is_some_and(|s| s.writers.gpu.whole(self.level_size(sub)));
+            if whole { mask | 1 << i } else { mask }
+        })
+    }
+
+    /// What an upload brings of each of `parts` parts (part `i` is host
+    /// subresource `sub(i)`, the title's level `mip(i)` of layer `layer(i)`):
+    /// the whole part where no copy wrote it, nothing where the GPU's
+    /// coverage leaves nothing of the title's new, else boxes of the blocks
+    /// the CPU wrote since the last upload outside the GPU's rectangles.
+    /// `skipped`: the parts the staging buffer's last detiling left out (a
+    /// bit each): one of them planned to be uploaded is kept back instead
+    /// (its bytes there are old) and counted as stale.
+    pub(crate) fn plan_parts(
+        &self,
+        parts: usize,
+        at: impl Fn(usize) -> (u32, u32, u32),
+        title: &dyn TitlePages,
+        skipped: u64,
+    ) -> (Vec<Upload>, PlanTally) {
+        let mut tally = PlanTally::default();
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        let plans = (0..parts)
+            .map(|i| {
+                let plan = self.plan_part(&mut subs, i, &at, title, &mut tally);
+                if plan != Upload::Nothing && i < 64 && skipped & 1 << i != 0 {
+                    tally.stale += 1;
+                    return Upload::Nothing;
                 }
+                plan
             })
-            .collect()
+            .collect();
+        (plans, tally)
     }
-}
 
-/// What a subresource of a host copy holds of the host GPU's writes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Owned {
-    None,
-    Whole,
-    /// These texel rectangles `[x0, y0, x1, y1)`.
-    Rects(Vec<[u32; 4]>),
-}
-
-/// Since the start: uploads of levels the host GPU wrote in part, made
-/// around its rectangles because the title wrote the level since
-/// ([`PreludeUpload::rewritten_around`]).
-static AROUND: AtomicU64 = AtomicU64::new(0);
-
-/// The parts of a `w` x `h` level that no rectangle of `rects` covers, as
-/// disjoint rectangles `[x0, y0, x1, y1)`: bands between the rectangles'
-/// edges, each cut where the rectangles that span it are. Edges stay where
-/// the rectangles put them (block-aligned if they are).
-pub(crate) fn uncovered(w: u32, h: u32, rects: &[[u32; 4]]) -> Vec<[u32; 4]> {
-    let rects: Vec<[u32; 4]> = rects
-        .iter()
-        .map(|r| [r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h)])
-        .filter(|r| r[0] < r[2] && r[1] < r[3])
-        .collect();
-    let mut ys: Vec<u32> = vec![0, h];
-    for r in &rects {
-        ys.push(r[1]);
-        ys.push(r[3]);
-    }
-    ys.sort_unstable();
-    ys.dedup();
-    let mut out: Vec<[u32; 4]> = Vec::new();
-    for band in ys.windows(2) {
-        let (y0, y1) = (band[0], band[1]);
-        let mut spans: Vec<(u32, u32)> = rects.iter().filter(|r| r[1] <= y0 && r[3] >= y1).map(|r| (r[0], r[2])).collect();
-        spans.sort_unstable();
-        let mut x = 0;
-        for (a, b) in spans {
-            if a > x {
-                out.push([x, y0, a, y1]);
+    fn plan_part(
+        &self,
+        subs: &mut std::collections::BTreeMap<u32, SubWriters>,
+        i: usize,
+        at: &impl Fn(usize) -> (u32, u32, u32),
+        title: &dyn TitlePages,
+        tally: &mut PlanTally,
+    ) -> Upload {
+        let (sub, layer, mip) = at(i);
+        let Some(s) = subs.get_mut(&sub).filter(|s| !s.writers.gpu.is_empty()) else {
+            return Upload::Whole;
+        };
+        tally.planned += 1;
+        let size = self.level_size(sub);
+        let Some((start, end)) = title.level_range(layer, mip) else {
+            // No single run of memory (a volume's level): what is
+            // the GPU's stays so, nothing around it is brought.
+            tally.unanswered += 1;
+            return Upload::Nothing;
+        };
+        // Mapped again after GPU writes into it: the memory holds the title's
+        // new bytes, and the claims of the GPU writes before the remap end.
+        // What the GPU wrote after it stays; the rest of the level is
+        // uploaded (a remap need not show in the write watch).
+        if let Some(remap) = remapped_after(start, end, s.writers.gpu.oldest()) {
+            s.writers.gpu.release_older(remap);
+            tally.remapped += 1;
+            if s.writers.gpu.is_empty() {
+                return Upload::Whole;
             }
-            x = x.max(b);
+            let kept: Vec<Rect> = s.writers.gpu.rects().iter().map(|&(r, _)| r).collect();
+            let rest = vireon_nexus::owner::subtract_all(&[[0, 0, size.0, size.1]], &kept);
+            return if rest.is_empty() { Upload::Nothing } else { Upload::Boxes(rest) };
         }
-        if x < w {
-            out.push([x, y0, w, y1]);
+        let Some(pages) = title.written(start, end) else {
+            tally.unanswered += 1;
+            return Upload::Nothing;
+        };
+        let newer: Vec<(u64, u64)> = pages.into_iter().filter(|&(_, at)| at > s.writers.since).collect();
+        if newer.is_empty() {
+            return Upload::Nothing;
+        }
+        let newest = newer.iter().map(|&(_, at)| at).max().unwrap_or(0);
+        let map = match &s.pages {
+            Some((memory, map)) if *memory == start => map.clone(),
+            _ => {
+                let made = std::time::Instant::now();
+                let Some(map) = title.page_rects(layer, mip, start) else {
+                    tally.unanswered += 1;
+                    return Upload::Nothing;
+                };
+                let mut map = map;
+                map.sort_unstable_by_key(|&(p, _)| p);
+                let map = Arc::new(map);
+                s.pages = Some((start, map.clone()));
+                tally.page_maps += 1;
+                tally.page_map_us += made.elapsed().as_micros() as u64;
+                map
+            }
+        };
+        let block = title.block();
+        let touched: Vec<Touched> = newer
+            .iter()
+            .flat_map(|&(page, epoch)| {
+                let from = map.partition_point(|&(p, _)| p < page);
+                map[from..].iter().take_while(move |&&(p, _)| p == page).map(move |&(_, e)| Touched {
+                    rect: [e[0] * block, e[1] * block, (e[2] * block).min(size.0), (e[3] * block).min(size.1)],
+                    epoch,
+                })
+            })
+            .collect();
+        let plan = vireon_nexus::owner::plan(&s.writers, size, &touched);
+        tally.ambiguous += plan.ambiguous;
+        // The CPU's writes found here all lie under the GPU's: decided
+        // for good (only a remap ends the GPU's claim, and that uploads
+        // the level whole).
+        if plan.upload == Upload::Nothing {
+            s.writers.since = s.writers.since.max(newest);
+        }
+        plan.upload
+    }
+
+    /// An upload of the parts planned as boxes was recorded from title bytes
+    /// read at asking `read`: the CPU's writes up to it are in the host copy.
+    fn uploaded(&self, parts: &[Upload], at: impl Fn(usize) -> u32, read: u64) {
+        let mut subs = self.subs.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, p) in parts.iter().enumerate() {
+            if matches!(p, Upload::Boxes(_))
+                && let Some(s) = subs.get_mut(&at(i))
+            {
+                s.writers.since = s.writers.since.max(read);
+            }
         }
     }
-    // Bands of the same cut one under another: one rectangle.
-    let mut joined: Vec<[u32; 4]> = Vec::with_capacity(out.len());
-    for r in out {
-        match joined.iter_mut().rev().find(|j| j[0] == r[0] && j[2] == r[2] && j[3] == r[1]) {
-            Some(j) => j[3] = r[3],
-            None => joined.push(r),
-        }
+
+    /// The rectangles the GPU's coverage of host subresource `sub` holds, for
+    /// the tests' memory check.
+    #[cfg(test)]
+    fn coverage_len(&self, sub: u32) -> usize {
+        self.subs.lock().unwrap_or_else(|e| e.into_inner()).get(&sub).map_or(0, |s| s.writers.gpu.len())
     }
-    joined
 }
 
 /// Whether an upload of the levels from `first` (the title's level) on of
 /// `resource`, a texture the host copied into, still has something to
-/// bring: a subresource that recorded copies do not write whole, or one
-/// whose copy's list is not submitted yet. Not where nothing is told apart
-/// (a copy of unknown place, or host work of another kind,
-/// `crate::external::output_written`): those are left alone whole, as before.
+/// bring: a subresource that submitted copies do not write whole. Not where
+/// nothing is told apart (a copy of unknown place, or host work of another
+/// kind, `crate::external::output_written`): those are left alone whole, as
+/// before.
 fn title_levels_left(resource: This, first: u32) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     crate::resource::made_copy(resource).is_some_and(|copy| {
         let written = &copy.gpu_written;
         if !written.told() {
@@ -1866,17 +2062,8 @@ fn title_levels_left(resource: This, first: u32) -> bool {
         }
         // (The upload begins at the host copy's first level at least.)
         let first = first.saturating_sub(copy.base).min(written.levels - 1);
-        written.whole_from.load(Relaxed) > first
-            || (0..written.layers).any(|layer| (first..written.levels).any(|l| !written.submitted_whole(layer * written.levels + l)))
+        (0..written.layers).any(|layer| (first..written.levels).any(|l| !written.whole(layer * written.levels + l)))
     })
-}
-
-/// Whether an upload copies its staging buffer's part `i` whole: no list
-/// submitted before its own copied into it ([`GpuWritten`]; what
-/// [`PreludeUpload::record`] does, for the tests).
-#[cfg(test)]
-fn part_sent(i: usize, owned: &[Owned]) -> bool {
-    owned.get(i).is_none_or(|o| *o == Owned::None)
 }
 
 /// Counts an upload [`keep_gpu_written`] left `left` of `parts`
@@ -1913,6 +2100,20 @@ impl PreludeUpload {
         self.staging.clone()
     }
 
+    /// Part `i` of the staging buffer: its host subresource, array layer and
+    /// the title's level.
+    fn part_at(&self, i: usize) -> (u32, u32, u32) {
+        let (mip, layer) = self.staging.part(i);
+        let levels = self.copy.gpu_written.levels;
+        ((mip - self.staging.level0) + layer * levels, layer, mip)
+    }
+
+    /// The bytes of part `i` of the staging buffer.
+    fn part_bytes(&self, i: usize) -> u64 {
+        let f = self.staging.footprints[i].Footprint;
+        u64::from(f.RowPitch) * u64::from(self.staging.rows[i]) * u64::from(f.Depth)
+    }
+
     /// On the submitting thread, once the check that refreshes the staging
     /// buffer has run for this submission: `Some(first upload)` if the
     /// list's prelude records the copy into the host texture, with what the
@@ -1920,28 +2121,48 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&mut self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        // VIREON (after lobomfz/VIctory-xmem `VICTORY_KEEP_GPU_WRITTEN`): by
-        // level, in submission order. The levels that copies of lists
-        // submitted before this one wrote are left out: title memory never
-        // had them, and copying it over them put back whatever it held. The
-        // other levels are uploaded: they are the title's. (The check below,
-        // without the switch, left the whole upload out as soon as any list
-        // anywhere had recorded a copy into any level, also one submitted
-        // after this list: the levels no copy wrote stayed empty, as blank
-        // or white blocks, until the texture was made again.)
+        // VIREON: by subresource and block, in submission order
+        // ([`GpuWritten`]). Before (no switch) the whole upload was left out
+        // as soon as any list anywhere had recorded a copy into any level,
+        // also one submitted after this list: the levels no copy wrote
+        // stayed empty, as blank or white blocks.
         if keep_gpu_written() && self.copy.gpu_written.told() {
+            let started = std::time::Instant::now();
             let parts = self.staging.footprints.len();
-            let first = self.staging.first - self.staging.level0;
-            self.owned = self.copy.gpu_written.submitted_of(first, parts);
-            self.rewritten_around(first);
-            let whole = self.owned.iter().filter(|o| **o == Owned::Whole).count();
-            if whole == parts {
+            let skipped = self.staging.skipped.load(Relaxed);
+            let (plans, tally) = self.copy.gpu_written.plan_parts(parts, |i| self.part_at(i), &StagingPages(&self.staging), skipped);
+            self.plans = plans;
+            let o = &OWNERSHIP;
+            o[0].fetch_add(tally.planned, Relaxed);
+            o[2].fetch_add(tally.ambiguous, Relaxed);
+            o[6].fetch_add(tally.page_maps, Relaxed);
+            o[7].fetch_add(tally.page_map_us, Relaxed);
+            o[8].fetch_add(tally.unanswered, Relaxed);
+            o[9].fetch_add(tally.remapped + tally.stale, Relaxed);
+            let nothing = self.plans.iter().filter(|p| **p == Upload::Nothing).count();
+            let boxed = self.plans.iter().filter(|p| matches!(p, Upload::Boxes(_))).count();
+            o[3].fetch_add(nothing as u64, Relaxed);
+            o[4].fetch_add(boxed as u64, Relaxed);
+            let left: u64 = (0..parts)
+                .map(|i| match &self.plans[i] {
+                    Upload::Nothing => self.part_bytes(i),
+                    Upload::Boxes(b) => {
+                        let f = self.staging.footprints[i].Footprint;
+                        let all = u64::from(f.Width) * u64::from(f.Height);
+                        let sent: u64 = b.iter().map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1])).sum();
+                        self.part_bytes(i) * all.saturating_sub(sent) / all.max(1)
+                    }
+                    Upload::Whole => 0,
+                })
+                .sum();
+            o[5].fetch_add(left, Relaxed);
+            o[1].fetch_add(started.elapsed().as_micros() as u64, Relaxed);
+            if nothing == parts {
                 spared_upload(self, parts, parts);
                 return None;
             }
-            let held = self.owned.iter().filter(|o| **o != Owned::None).count();
-            if held != 0 {
-                spared_upload(self, held, parts);
+            if nothing + boxed != 0 {
+                spared_upload(self, nothing + boxed, parts);
             }
         } else
         // The host wrote the texture (a bake's copy into it) after this list
@@ -1973,6 +2194,12 @@ impl PreludeUpload {
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        // Boxes go up from the bytes the check read: the CPU's writes up to
+        // that asking are in the host copy now.
+        if self.plans.iter().any(|p| matches!(p, Upload::Boxes(_))) {
+            let read = self.staging.read_asking();
+            self.copy.gpu_written.uploaded(&self.plans, |i| self.part_at(i).0, read);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         // A host copy that took the place of one with fewer levels: the slots
@@ -1999,39 +2226,6 @@ impl PreludeUpload {
         Some(first_upload)
     }
 
-    /// Of [`PreludeUpload::owned`], the levels the host GPU wrote in part:
-    /// uploaded around its rectangles only if the title wrote that level's
-    /// memory after the copies were submitted (its new bytes, the
-    /// neighbours of a baked atlas block, say); else left out whole, as
-    /// before. Untouched, the rest of such a level is whatever title memory
-    /// held (another texture's bytes: coloured specks on faces, run n04),
-    /// which the first copy zeroed (`VICTORY_COPY_OVER_TITLE`). A level the
-    /// GPU wrote whole stays the host's: title memory never had its bytes,
-    /// and a write of part of it says nothing of the rest. A 3D texture's
-    /// level is no single run of memory, and memory the write watch cannot
-    /// answer for says nothing: those are left out whole.
-    fn rewritten_around(&mut self, first: u32) {
-        let written = &self.copy.gpu_written;
-        let since = written.owned_at.load(std::sync::atomic::Ordering::Relaxed);
-        let start = self.staging.memory as usize;
-        for (i, owned) in self.owned.iter_mut().enumerate() {
-            if !matches!(owned, Owned::Rects(_)) {
-                continue;
-            }
-            let sub = first + i as u32;
-            let (level, layer) = (sub % written.levels, sub / written.levels);
-            let rewritten = self.staging.layout.level_range(layer, level + self.copy.base).is_some_and(|range| {
-                let (a, b) = (start + range.start as usize, start + range.end as usize);
-                crate::watch::writes_since(a, b, false, since).is_some_and(|(_, changed)| changed)
-            });
-            if rewritten {
-                AROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            } else {
-                *owned = Owned::Whole;
-            }
-        }
-    }
-
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
@@ -2039,41 +2233,18 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
-            // A level the host GPU copied into is the host's ([`GpuWritten`]);
-            // of one it copied into in part, the rest is uploaded.
-            let boxes = match self.owned.get(i) {
-                Some(Owned::Whole) => continue,
-                Some(Owned::Rects(rects)) => Some(uncovered(footprint.Footprint.Width, footprint.Footprint.Height, rects)),
+            // What of the part the GPU's writes leave to the title ([`GpuWritten`]).
+            let boxes = match self.plans.get(i) {
+                Some(Upload::Nothing) => continue,
+                Some(Upload::Boxes(boxes)) => Some(boxes),
                 _ => None,
             };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                    SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
-                },
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: self.part_at(i).0 },
             };
-            if let Some(boxes) = boxes {
-                let from = D3D12_TEXTURE_COPY_LOCATION {
-                    // SAFETY: as above.
-                    pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
-                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
-                            Offset: self.staging.copy_base() + footprint.Offset,
-                            ..*footprint
-                        },
-                    },
-                };
-                for b in boxes {
-                    let area = D3D12_BOX { left: b[0], top: b[1], front: 0, right: b[2], bottom: b[3], back: 1 };
-                    // SAFETY: an open list; both locations name live resources; the box
-                    // lies inside the footprint, at the edges of the GPU's rectangles.
-                    unsafe { list.CopyTextureRegion(&to, b[0], b[1], 0, &from, Some(&area)) };
-                }
-                continue;
-            }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
                 pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
@@ -2085,8 +2256,24 @@ impl PreludeUpload {
                     },
                 },
             };
-            // SAFETY: an open list; both locations name live resources.
-            unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            match boxes {
+                Some(boxes) => {
+                    let (w, h) = (footprint.Footprint.Width, footprint.Footprint.Height);
+                    for b in boxes {
+                        let b: Rect = [b[0].min(w), b[1].min(h), b[2].min(w), b[3].min(h)];
+                        if b[0] >= b[2] || b[1] >= b[3] {
+                            continue;
+                        }
+                        let area = D3D12_BOX { left: b[0], top: b[1], front: 0, right: b[2], bottom: b[3], back: 1 };
+                        // SAFETY: an open list; both locations name live resources; the box
+                        // lies inside the footprint, at block edges (the GPU's rectangles'
+                        // and the layout's).
+                        unsafe { list.CopyTextureRegion(&to, b[0], b[1], 0, &from, Some(&area)) };
+                    }
+                }
+                // SAFETY: an open list; both locations name live resources.
+                None => unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) },
+            }
         }
     }
 }
@@ -2670,6 +2857,26 @@ impl Staging {
         (self.memory as usize, self.read)
     }
 
+    /// The asking that the bytes the staging buffer holds were last read at
+    /// (0: not read under the write watch).
+    fn read_asking(&self) -> u64 {
+        self.last.lock().unwrap_or_else(|e| e.into_inner()).asked
+    }
+
+    /// The parts (a bit each, the first 64) that submitted GPU copies wrote
+    /// whole: no upload brings them ([`GpuWritten`]), so they are neither
+    /// detiled nor, when every part is such, read and hashed (VIREON).
+    fn owned_mask(&self) -> u64 {
+        if !keep_gpu_written() || self.gpu.is_some() || !self.owner.told() {
+            return 0;
+        }
+        let levels = self.owner.levels;
+        self.owner.whole_parts(self.footprints.len(), |i| {
+            let (mip, layer) = self.part(i);
+            (mip - self.level0) + layer * levels
+        })
+    }
+
     /// The title's level and the array slice of the staging buffer's part
     /// `i`.
     fn part(&self, i: usize) -> (u32, u32) {
@@ -2772,9 +2979,20 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        // VIREON: every part the GPU's whole (no upload brings any): nothing
+        // to read, hash or detile. A part left out before and needed now is
+        // read again, whatever the write watch says.
+        let owned = self.owned_mask();
+        let parts = self.footprints.len();
+        if parts <= 64 && parts != 0 && owned == u64::MAX >> (64 - parts) {
+            self.skipped.store(owned, std::sync::atomic::Ordering::Relaxed);
+            OWNERSHIP[11].fetch_add(size as u64, std::sync::atomic::Ordering::Relaxed);
+            return 0;
+        }
+        let needed_again = self.skipped.load(std::sync::atomic::Ordering::Relaxed) & !owned != 0;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
-        let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
+        let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed) || needed_again;
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
         if alone && !exact && last.hash.is_some() {
             return 0;
@@ -3151,6 +3369,10 @@ impl Staging {
         DETILED[1].fetch_add(size as u64, Relaxed);
         DETILED[2].fetch_add(1, Relaxed);
         let _timed = DetileTimed(started);
+        // VIREON: the parts the GPU wrote whole are no upload's; left as they
+        // are (and read again once one is needed, [`Staging::refresh`]).
+        let owned = self.owned_mask();
+        self.skipped.store(owned, Relaxed);
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             let f = footprint.Footprint;
@@ -3160,6 +3382,10 @@ impl Staging {
             // block of the pool goes on with another texture's.
             let len = (pitch * rows as usize * f.Depth as usize)
                 .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            if i < 64 && owned & 1 << i != 0 {
+                OWNERSHIP[10].fetch_add(len as u64, Relaxed);
+                continue;
+            }
             // SAFETY: the subresource's part of the mapped staging buffer.
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
@@ -3775,6 +4001,8 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
+        owner: copy.gpu_written.clone(),
+        skipped: AtomicU64::new(0),
         gpu,
     });
     map.insert(resource as usize, s.clone());
@@ -4734,13 +4962,68 @@ mod spare_linear_tests {
     }
 }
 
-/// From lobomfz/VIctory-xmem's tests of the same rule, and VIREON's for regions, unknown
-/// places and long arrays.
+/// The production planner ([`GpuWritten::plan_parts`]) over a real GFX10 layout and a write
+/// watch the tests set (VIREON, review 2026-12-03), and the rules from lobomfz/VIctory-xmem's
+/// tests: submission order, unknown places, long arrays.
 #[cfg(test)]
 mod gpu_written_tests {
-    use super::{GpuWritten, Owned, Written, part_sent, uncovered};
-    use std::sync::atomic::Ordering::Relaxed;
+    use super::{GpuWritten, Recorded, TitlePages, Upload, Written, memory_remapped_at};
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
     use windows::Win32::Graphics::Direct3D12::*;
+
+    const PAGE: u64 = 64 << 10;
+
+    /// A 2D texture's title memory at `base`, laid out by GFX10, with the pages the "write
+    /// watch" found written and the asking that did.
+    struct Title {
+        layout: Layout,
+        base: usize,
+        written: Mutex<BTreeMap<u64, u64>>,
+        watched: bool,
+    }
+
+    impl Title {
+        fn new(size: u32, mips: u32, layers: u32, base: usize) -> Title {
+            let desc = Desc { dimension: Dimension::Tex2d, width: size, height: size, depth: layers, mips, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S };
+            Title { layout: Layout::new(&desc).unwrap(), base, written: Mutex::new(BTreeMap::new()), watched: true }
+        }
+
+        /// The title writes element (`x`, `y`) of `mip` of `layer`; the asking `epoch` finds it.
+        fn cpu_writes(&self, layer: u32, mip: u32, x: u32, y: u32, epoch: u64) -> u64 {
+            let page = (self.base as u64 + self.layout.offset(mip, x, y, layer).unwrap()) / PAGE;
+            self.written.lock().unwrap().insert(page, epoch);
+            page
+        }
+
+        /// The texels of `mip` that `page` holds.
+        fn texels_of(&self, layer: u32, mip: u32, page: u64) -> Vec<[u32; 4]> {
+            let map = self.layout.page_rects(layer, mip, self.base as u64, PAGE).unwrap();
+            map.into_iter().filter(|&(p, _)| p == page).map(|(_, r)| r).collect()
+        }
+    }
+
+    impl TitlePages for Title {
+        fn level_range(&self, layer: u32, mip: u32) -> Option<(usize, usize)> {
+            self.layout.level_range(layer, mip).map(|r| (self.base + r.start as usize, self.base + r.end as usize))
+        }
+        fn written(&self, start: usize, end: usize) -> Option<Vec<(u64, u64)>> {
+            let (a, b) = (start as u64 / PAGE, (end as u64).div_ceil(PAGE));
+            self.watched.then(|| self.written.lock().unwrap().range(a..b).map(|(&p, &e)| (p, e)).collect())
+        }
+        fn page_rects(&self, layer: u32, mip: u32, start: usize) -> Option<Vec<(u64, [u32; 4])>> {
+            // (`start` is the level's; the layout's offsets count from the texture's.)
+            let _ = start;
+            self.layout.page_rects(layer, mip, self.base as u64, PAGE)
+        }
+        fn block(&self) -> u32 {
+            1
+        }
+        fn page(&self) -> u64 {
+            PAGE
+        }
+    }
 
     fn texture(size: u32, levels: u16, layers: u16) -> GpuWritten {
         GpuWritten::of(&D3D12_RESOURCE_DESC {
@@ -4753,73 +5036,231 @@ mod gpu_written_tests {
         })
     }
 
+    fn rect(sub: u32, r: [u32; 4]) -> Written {
+        Written::Region { sub, rect: Some(r) }
+    }
+
     fn level(sub: u32) -> Written {
         Written::Region { sub, rect: None }
     }
 
-    /// The baked decoration (256x256, nine levels): a draw list asks for its upload, a bake
-    /// list recorded after it copies level after level and is submitted first. Recorded, not
-    /// submitted: the upload brings everything (it runs before the copies); submitted: it
-    /// leaves every level out.
+    /// One layer, part `i` is host subresource and title level `i`.
+    fn plan(written: &GpuWritten, title: &Title, parts: usize) -> Vec<Upload> {
+        written.plan_parts(parts, |i| (i as u32, 0, i as u32), title, 0).0
+    }
+
+    fn area(rects: &[[u32; 4]]) -> u64 {
+        rects.iter().map(|r| u64::from(r[2] - r[0]) * u64::from(r[3] - r[1])).sum()
+    }
+
+    /// The review's order, through the production planner: the GPU writes a rectangle of mip A
+    /// at 10, the title writes mip A outside it (found at 20), the GPU writes mip B at 30, then
+    /// A is refreshed. Before, B's submission moved the texture's one "owned since" to 30, the
+    /// write at 20 looked older than the GPU's data, and A was left out whole: the CPU's change
+    /// was lost. Now A uploads exactly the blocks of the written page, B is the GPU's.
     #[test]
-    fn a_bake_recorded_later_and_submitted_first_keeps_every_level() {
+    fn a_gpu_write_into_mip_b_keeps_a_cpu_write_into_mip_a() {
+        let title = Title::new(256, 9, 1, 0x4000_0000);
         let written = texture(256, 9, 1);
-        assert!(!written.told());
-        let mut of_the_list = super::Recorded::default();
-        for l in 0..9 {
-            assert_eq!(written.whole_from.load(Relaxed), 9, "level {l}");
-            of_the_list.join(written.record(level(l)));
-        }
-        assert!(written.told());
-        assert_eq!(written.whole_from.load(Relaxed), 0);
-        assert!(written.submitted_of(0, 9).iter().all(|o| *o == Owned::None), "the list order: not submitted yet");
-        written.submit(&of_the_list);
-        let owned = written.submitted_of(0, 9);
-        assert!(owned.iter().all(|o| *o == Owned::Whole));
-        assert!((0..9).all(|i| !part_sent(i, &owned)));
+        written.submit_at(&written.record(rect(0, [0, 0, 64, 64])), 10);
+        // An element far from the rectangle: its page holds none of it.
+        let page = title.cpu_writes(0, 0, 200, 200, 20);
+        let cpu = title.texels_of(0, 0, page);
+        assert!(cpu.iter().all(|r| r[0] >= 64 || r[1] >= 64), "the test's page is beside the rectangle: {cpu:?}");
+        written.submit_at(&written.record(level(1)), 30);
+        let plans = plan(&written, &title, 9);
+        let Upload::Boxes(boxes) = &plans[0] else { panic!("mip A: {:?}", plans[0]) };
+        assert_eq!(area(boxes), area(&cpu), "mip A brings the CPU's page, all of it");
+        assert!(boxes.iter().all(|b| b[0] >= 64 || b[1] >= 64), "never over the GPU's rectangle");
+        assert_eq!(plans[1], Upload::Nothing, "mip B is the GPU's");
+        assert!(plans[2..].iter().all(|p| *p == Upload::Whole), "the other levels are the title's");
+        // Uploaded from bytes read at 20: the same page is not brought again until written again.
+        written.uploaded(&plans, |i| i as u32, 20);
+        assert_eq!(plan(&written, &title, 1)[0], Upload::Nothing);
+        title.cpu_writes(0, 0, 200, 200, 40);
+        assert!(matches!(plan(&written, &title, 1)[0], Upload::Boxes(_)));
     }
 
-    /// A texture streamed bigger (twelve levels): the title reads the three large levels into
-    /// memory and copies the nine small ones. The upload brings the large levels only.
+    /// A page that holds both the GPU's rectangle and texels beside it, written after the GPU:
+    /// the texels beside are brought, the GPU's are kept (ambiguous, counted).
     #[test]
-    fn a_texture_streamed_bigger_is_uploaded_but_for_its_copied_levels() {
-        let written = texture(2048, 12, 1);
-        let mut rec = super::Recorded::default();
-        for l in (3..12).rev() {
-            rec.join(written.record(level(l)));
-        }
-        assert_eq!(written.whole_from.load(Relaxed), 3);
-        written.submit(&rec);
-        let owned = written.submitted_of(0, 12);
-        let sent: Vec<usize> = (0..12).filter(|&i| part_sent(i, &owned)).collect();
-        assert_eq!(sent, [0, 1, 2]);
-        // A staging buffer that begins at the host copy's level 2: its part 1 is copied.
-        let from_two = written.submitted_of(2, 10);
-        assert_eq!((from_two[0].clone(), from_two[1].clone()), (Owned::None, Owned::Whole));
+    fn a_page_over_the_gpus_rectangle_brings_only_its_other_texels() {
+        let title = Title::new(256, 9, 1, 0x4100_0000);
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(rect(0, [0, 0, 16, 16])), 10);
+        let page = title.cpu_writes(0, 0, 0, 0, 20);
+        let cpu = title.texels_of(0, 0, page);
+        let (plans, tally) = written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 0);
+        let Upload::Boxes(boxes) = &plans[0] else { panic!("{:?}", plans[0]) };
+        assert_eq!(area(boxes), area(&cpu) - 16 * 16);
+        assert!(boxes.iter().all(|b| b[0] >= 16 || b[1] >= 16));
+        assert_eq!(tally.ambiguous, 16 * 16);
     }
 
-    /// A bake into one 256x256 block of a 2048x2048 atlas: only that block is the GPU's; the
-    /// untouched neighbouring blocks are the title's (uploaded around the block once the title
-    /// writes them), and the upload's boxes never touch the block. A rectangle that covers the
-    /// level is the whole level.
+    /// Two GPU writes into one mip around a CPU write: the CPU's texels under the later GPU
+    /// write are the GPU's, the rest of its page is brought.
     #[test]
-    fn untouched_neighbouring_atlas_blocks_stay_the_titles() {
-        let atlas = texture(2048, 1, 1);
-        let rec = atlas.record(Written::Region { sub: 0, rect: Some([512, 512, 768, 768]) });
-        atlas.submit(&rec);
-        let owned = atlas.submitted_of(0, 1);
-        let Owned::Rects(rects) = &owned[0] else { panic!("{owned:?}") };
-        assert_eq!(rects, &vec![[512, 512, 768, 768]]);
-        assert!(!part_sent(0, &owned), "not uploaded whole");
-        let boxes = uncovered(2048, 2048, rects);
-        let area: u64 = boxes.iter().map(|b| u64::from(b[2] - b[0]) * u64::from(b[3] - b[1])).sum();
-        assert_eq!(area, 2048 * 2048 - 256 * 256);
-        assert!(boxes.iter().all(|b| b[2] <= 512 || b[0] >= 768 || b[3] <= 512 || b[1] >= 768), "no box over the block");
-        // Clipped at the level's edge, and a rectangle over all of it is the whole level.
-        let small = texture(64, 1, 1);
-        let rec = small.record(Written::Region { sub: 0, rect: Some([0, 0, 100, 100]) });
-        small.submit(&rec);
-        assert_eq!(small.submitted_of(0, 1), vec![Owned::Whole]);
+    fn two_gpu_writes_in_one_mip_order_against_the_cpu() {
+        let title = Title::new(256, 9, 1, 0x4200_0000);
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(rect(0, [0, 0, 32, 32])), 10);
+        let page = title.cpu_writes(0, 0, 40, 0, 20);
+        let cpu = title.texels_of(0, 0, page);
+        written.submit_at(&written.record(rect(0, [32, 0, 64, 32])), 30);
+        let (plans, tally) = written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 0);
+        let Upload::Boxes(boxes) = &plans[0] else { panic!("{:?}", plans[0]) };
+        assert_eq!(area(boxes), area(&cpu) - 64 * 32);
+        assert!(boxes.iter().all(|b| b[0] >= 64 || b[1] >= 32));
+        // The rectangle written at 10 is older than the page: ambiguous; the one at 30 is not.
+        assert_eq!(tally.ambiguous, 32 * 32);
+    }
+
+    /// The same block on 4,096 submissions is one rectangle; one list that copies it 4,096
+    /// times records one rectangle.
+    #[test]
+    fn one_block_written_4096_times_is_kept_once() {
+        let written = texture(2048, 1, 1);
+        let mut list = Recorded::default();
+        for epoch in 1..=4096 {
+            let rec = written.record(rect(0, [512, 512, 768, 768]));
+            list.join(rec.clone());
+            written.submit_at(&rec, epoch);
+        }
+        assert_eq!(written.coverage_len(0), 1);
+        assert_eq!(list.entries(), 1);
+    }
+
+    /// A list recorded and reset unsubmitted writes nothing; one submitted twice (replayed)
+    /// writes again, at its later submission.
+    #[test]
+    fn reset_lists_write_nothing_and_replayed_ones_write_again() {
+        let title = Title::new(256, 9, 1, 0x4300_0000);
+        let written = texture(256, 9, 1);
+        let rec = written.record(rect(0, [0, 0, 64, 64]));
+        assert!(written.told(), "recorded copies are told apart");
+        drop(rec);
+        assert_eq!(plan(&written, &title, 1)[0], Upload::Whole, "a reset list's copy is no one's");
+        let rec = written.record(rect(0, [0, 0, 64, 64]));
+        written.submit_at(&rec, 10);
+        let page = title.cpu_writes(0, 0, 0, 0, 20);
+        written.submit_at(&rec, 40);
+        let (plans, tally) = written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 0);
+        assert_eq!(tally.ambiguous, 0, "the replay is newer than the page");
+        let Upload::Boxes(boxes) = &plans[0] else { panic!("{:?}", plans[0]) };
+        assert_eq!(area(boxes), area(&title.texels_of(0, 0, page)) - 64 * 64);
+    }
+
+    /// The memory was mapped again after the GPU wrote the level: the level is the title's.
+    #[test]
+    fn a_remap_after_the_gpu_write_makes_the_level_the_titles() {
+        let base = 0x4400_0000;
+        let title = Title::new(256, 9, 1, base);
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(level(0)), 10);
+        assert_eq!(plan(&written, &title, 1)[0], Upload::Nothing);
+        // A remap before the write changes nothing.
+        let (start, end) = title.level_range(0, 0).unwrap();
+        memory_remapped_at(start, end - start, 5);
+        assert_eq!(plan(&written, &title, 1)[0], Upload::Nothing);
+        // Another level's memory changes nothing either.
+        let (s1, e1) = title.level_range(0, 1).unwrap();
+        memory_remapped_at(s1, e1 - s1, 50);
+        assert_eq!(plan(&written, &title, 1)[0], Upload::Nothing);
+        memory_remapped_at(start + 0x1_0000, 0x1_0000, 50);
+        let (plans, tally) = written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 0);
+        assert_eq!(plans[0], Upload::Whole);
+        assert_eq!(tally.remapped, 1);
+        assert!(!written.whole(0));
+    }
+
+    /// A remap between two GPU writes into one level: the earlier write's claim ends, the
+    /// later one's stays, and everything else of the level is uploaded.
+    #[test]
+    fn a_remap_between_two_gpu_writes_keeps_the_later_one() {
+        let base = 0x4a00_0000;
+        let title = Title::new(256, 1, 1, base);
+        let written = texture(256, 1, 1);
+        written.submit_at(&written.record(rect(0, [0, 0, 64, 64])), 10);
+        let (start, end) = title.level_range(0, 0).unwrap();
+        memory_remapped_at(start, end - start, 20);
+        written.submit_at(&written.record(rect(0, [128, 128, 192, 192])), 30);
+        let Upload::Boxes(boxes) = &plan(&written, &title, 1)[0] else { panic!() };
+        assert_eq!(area(boxes), 256 * 256 - 64 * 64);
+        assert!(boxes.iter().all(|b| b[2] <= 128 || b[0] >= 192 || b[3] <= 128 || b[1] >= 192));
+    }
+
+    /// Two host copies over one memory (aliases): one CPU write is planned against each one's
+    /// own coverage.
+    #[test]
+    fn aliases_plan_one_cpu_write_against_their_own_coverage() {
+        let title = Title::new(256, 1, 1, 0x4500_0000);
+        let (x, y) = (texture(256, 1, 1), texture(256, 1, 1));
+        let (rx, ry) = ([0, 0, 64, 256], [192, 0, 256, 256]);
+        x.submit_at(&x.record(rect(0, rx)), 10);
+        y.submit_at(&y.record(rect(0, ry)), 10);
+        let page = title.cpu_writes(0, 0, 0, 0, 20);
+        let cpu = title.texels_of(0, 0, page);
+        let under = |r: [u32; 4]| -> u64 {
+            cpu.iter()
+                .map(|c| [c[0].max(r[0]), c[1].max(r[1]), c[2].min(r[2]), c[3].min(r[3])])
+                .filter(|i| i[0] < i[2] && i[1] < i[3])
+                .map(|i| u64::from(i[2] - i[0]) * u64::from(i[3] - i[1]))
+                .sum()
+        };
+        let Upload::Boxes(bx) = &plan(&x, &title, 1)[0] else { panic!() };
+        let Upload::Boxes(by) = &plan(&y, &title, 1)[0] else { panic!() };
+        assert_eq!(area(bx), area(&cpu) - under(rx));
+        assert_eq!(area(by), area(&cpu) - under(ry));
+        assert!(under(rx) != 0, "the page lies under one alias's rectangle in part");
+    }
+
+    /// Mips that share the tail block: a write to it touches every tail mip; each is planned
+    /// against its own coverage (one the GPU wrote whole brings nothing, one it never wrote is
+    /// the title's whole, one it wrote in part brings the rest).
+    #[test]
+    fn a_tail_page_touches_each_tail_mip_on_its_own() {
+        let title = Title::new(256, 9, 1, 0x4600_0000);
+        let tail = title.layout.first_tail_mip;
+        assert!(tail + 2 < 9, "the layout has a tail of several mips: {tail}");
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(level(tail)), 10);
+        written.submit_at(&written.record(rect(tail + 1, [0, 0, 1, 1])), 10);
+        title.cpu_writes(0, tail, 0, 0, 20);
+        let plans = plan(&written, &title, 9);
+        assert_eq!(plans[tail as usize], Upload::Nothing);
+        let Upload::Boxes(boxes) = &plans[tail as usize + 1] else { panic!("{:?}", plans[tail as usize + 1]) };
+        let n: u32 = (256u32 >> (tail + 1)).max(1);
+        assert_eq!(area(boxes), u64::from(n * n) - 1);
+        assert_eq!(plans[tail as usize + 2], Upload::Whole);
+    }
+
+    /// Memory the write watch does not answer for (and a volume's level, no single run): the
+    /// GPU's stays so, nothing is brought around it.
+    #[test]
+    fn unanswered_memory_keeps_the_gpus() {
+        let mut title = Title::new(256, 9, 1, 0x4700_0000);
+        title.watched = false;
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(rect(0, [0, 0, 64, 64])), 10);
+        let (plans, tally) = written.plan_parts(2, |i| (i as u32, 0, i as u32), &title, 0);
+        assert_eq!(plans, vec![Upload::Nothing, Upload::Whole]);
+        assert_eq!(tally.unanswered, 1);
+    }
+
+    /// A part the staging buffer's last detiling left out (the GPU's whole then) and needed now
+    /// is kept back once, as stale.
+    #[test]
+    fn a_part_left_out_of_the_detiling_is_kept_back_once() {
+        let base = 0x4800_0000;
+        let title = Title::new(256, 9, 1, base);
+        let written = texture(256, 9, 1);
+        written.submit_at(&written.record(level(0)), 10);
+        assert_eq!(written.whole_parts(9, |i| i as u32), 1);
+        let (start, end) = title.level_range(0, 0).unwrap();
+        memory_remapped_at(start, end - start, 50);
+        let (plans, tally) = written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 1);
+        assert_eq!((plans[0].clone(), tally.stale), (Upload::Nothing, 1));
+        assert_eq!(written.plan_parts(1, |i| (i as u32, 0, i as u32), &title, 0).0[0], Upload::Whole);
     }
 
     /// A copy whose host subresource is not known leaves the texture on the whole-texture
@@ -4829,66 +5270,31 @@ mod gpu_written_tests {
         let written = texture(256, 4, 1);
         let rec = written.record(level(1));
         assert!(written.told());
-        assert_eq!(written.record(Written::Unresolved), super::Recorded::default());
+        assert_eq!(written.record(Written::Unresolved), Recorded::default());
         assert!(!written.told());
-        written.submit(&rec);
-        assert_eq!(written.submitted_of(1, 1), vec![Owned::Whole]);
+        written.submit_at(&rec, 1);
+        assert!(written.whole(1));
     }
 
-    /// Layers: whole from a level on only when every layer has it; a whole copy writes every
-    /// subresource; another plane's subresources are no upload's; past 64 subresources the
-    /// words are made as needed and every subresource is told apart.
+    /// Layers, planes, whole copies, and more than 64 subresources: every subresource is told
+    /// apart, and parts of a second layer map to their own subresources.
     #[test]
     fn layers_planes_whole_copies_and_long_arrays() {
         let cube = texture(64, 3, 6);
-        for layer in 0..6 {
-            assert_eq!(cube.whole_from.load(Relaxed), 3);
-            cube.record(level(layer * 3 + 2));
-        }
-        assert_eq!(cube.whole_from.load(Relaxed), 2);
-        assert_eq!(cube.record(level(18)), super::Recorded::default(), "the second plane's first");
-        let all = cube.record(Written::Whole);
-        assert_eq!(cube.whole_from.load(Relaxed), 0);
-        cube.submit(&all);
-        assert!(cube.submitted_of(0, 18).iter().all(|o| *o == Owned::Whole));
+        assert_eq!(cube.record(level(18)), Recorded::default(), "the second plane's first");
+        cube.submit_at(&cube.record(level(5)), 1);
+        assert!(cube.whole(5) && !cube.whole(2) && !cube.whole(8));
+        cube.submit_at(&cube.record(Written::Whole), 2);
+        assert!((0..18).all(|sub| cube.whole(sub)));
         // 9 levels of 8 layers: 72 subresources.
         let long = texture(256, 9, 8);
-        let rec = long.record(level(70));
-        assert!(long.told());
-        long.submit(&rec);
-        assert_eq!(long.submitted_of(69, 3), vec![Owned::None, Owned::Whole, Owned::None]);
-        let all = long.record(Written::Whole);
-        long.submit(&all);
-        assert!(long.submitted_of(0, 72).iter().all(|o| *o == Owned::Whole));
-    }
-
-    /// The parts no rectangle covers: disjoint, inside the level, and with the rectangles the
-    /// whole level, for overlapping, touching and out-of-bounds rectangles.
-    #[test]
-    fn uncovered_parts_and_rectangles_make_the_level() {
-        let cases: Vec<(u32, u32, Vec<[u32; 4]>)> = vec![
-            (16, 16, vec![]),
-            (16, 16, vec![[0, 0, 16, 16]]),
-            (64, 32, vec![[4, 4, 20, 12], [16, 8, 40, 28], [40, 0, 64, 4]]),
-            (64, 64, vec![[0, 0, 32, 32], [32, 32, 64, 64], [60, 0, 99, 8]]),
-        ];
-        for (w, h, rects) in cases {
-            let boxes = uncovered(w, h, &rects);
-            let mut grid = vec![0u8; (w * h) as usize];
-            for b in &boxes {
-                assert!(b[0] < b[2] && b[1] < b[3] && b[2] <= w && b[3] <= h, "{b:?}");
-                for y in b[1]..b[3] {
-                    for x in b[0]..b[2] {
-                        grid[(y * w + x) as usize] += 1;
-                    }
-                }
-            }
-            for y in 0..h {
-                for x in 0..w {
-                    let covered = rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
-                    assert_eq!(grid[(y * w + x) as usize], u8::from(!covered), "({x},{y}) of {w}x{h} {rects:?}");
-                }
-            }
-        }
+        long.submit_at(&long.record(level(70)), 1);
+        assert!(long.whole(70) && !long.whole(69) && !long.whole(71));
+        // Part 9 of a two-layer staging buffer from level 0 is layer 1's level 0: subresource 9.
+        let title = Title::new(256, 9, 8, 0x4900_0000);
+        long.submit_at(&long.record(level(9)), 1);
+        let plans = long.plan_parts(10, |i| ((i % 9) as u32 + (i / 9) as u32 * 9, (i / 9) as u32, (i % 9) as u32), &title, 0).0;
+        assert_eq!(plans[9], Upload::Nothing);
+        assert_eq!(plans[0], Upload::Whole);
     }
 }

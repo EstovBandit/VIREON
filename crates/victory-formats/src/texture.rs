@@ -960,6 +960,52 @@ impl Layout {
         Some(base + start..base + start + len)
     }
 
+    /// The elements of mip `mip` of array slice `slice` by the `page`-byte
+    /// page of memory they lie in, for a texture placed at address `start`
+    /// (VIREON): `(page number, (start + offset) / page, and [x0, y0, x1, y1)
+    /// in elements)`, rectangles that do
+    /// not overlap and together hold every element of the mip once. Made
+    /// row by row and joined downwards, so a tiled mip gives a rectangle or
+    /// a few per page and a linear one up to three. Tells which of a mip's
+    /// blocks a page the write watch found written holds (`victory-gpu`
+    /// texture ownership). `None` for a 3D texture, past the last slice, and
+    /// for layouts [`Layout::offset`] cannot address.
+    pub fn page_rects(&self, slice: u32, mip: u32, start: u64, page: u64) -> Option<Vec<(u64, [u32; 4])>> {
+        let m = *self.mips.get(mip as usize)?;
+        if self.desc.dimension == Dimension::Tex3d || slice >= self.slices.max(1) || page == 0 || !self.addressable() {
+            return None;
+        }
+        let mut out: Vec<(u64, [u32; 4])> = Vec::new();
+        // Rectangles that end at the row above, by (page, x0, x1).
+        let mut open: std::collections::HashMap<(u64, u32, u32), usize> = std::collections::HashMap::new();
+        let mut next: std::collections::HashMap<(u64, u32, u32), usize> = std::collections::HashMap::new();
+        for y in 0..m.height {
+            next.clear();
+            let mut x = 0;
+            while x < m.width {
+                let at = (start + self.offset(mip, x, y, slice).ok()?) / page;
+                let mut end = x + 1;
+                while end < m.width && (start + self.offset(mip, end, y, slice).ok()?) / page == at {
+                    end += 1;
+                }
+                let key = (at, x, end);
+                match open.get(&key) {
+                    Some(&i) => {
+                        out[i].1[3] = y + 1;
+                        next.insert(key, i);
+                    }
+                    None => {
+                        next.insert(key, out.len());
+                        out.push((at, [x, y, end, y + 1]));
+                    }
+                }
+                x = end;
+            }
+            std::mem::swap(&mut open, &mut next);
+        }
+        Some(out)
+    }
+
     /// Byte offset of element (`x`, `y`) of mip `mip` in array slice or
     /// depth slice `z`. Coordinates must lie inside the mip.
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
@@ -1734,6 +1780,52 @@ mod tests {
                 assert!(layout.level_range(slices, 0).is_none());
             }
         }
+    }
+
+    /// Each element of a mip is in exactly one of its page rectangles, the
+    /// one of the page its offset lies in: tiled and XOR modes on both
+    /// consoles, arrays, tails, a linear layout, and pages of 4 and 64 KiB.
+    #[test]
+    fn page_rectangles_hold_each_element_once_in_its_page() {
+        let cases = [
+            (300u32, 200u32, 3u32, 4u32, Swizzle::SW_64KB_R_X),
+            (70, 50, 2, 16, Swizzle::SW_4KB_D_X),
+            (129, 65, 1, 2, Swizzle::SW_64KB_Z_X),
+            (256, 256, 1, 4, Swizzle::SW_64KB_S),
+            (33, 17, 4, 4, Swizzle::SW_4KB_S_X),
+            (200, 90, 2, 4, Swizzle::LINEAR),
+        ];
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for (width, height, depth, bytes, swizzle) in cases {
+                let mips = 32 - width.max(height).leading_zeros();
+                let desc = Desc { dimension: Dimension::Tex2d, width, height, depth, mips, element_bytes: bytes, block: 1, samples: 1, swizzle };
+                let mut layout = Layout::new(&desc).unwrap();
+                layout.configure_xor(config);
+                if !layout.addressable() {
+                    continue;
+                }
+                for (page, start) in [(4u64 << 10, 0u64), (64 << 10, 0), (64 << 10, 0x7_3000)] {
+                    for slice in 0..depth {
+                        for mip in 0..mips {
+                            let rects = layout.page_rects(slice, mip, start, page).unwrap();
+                            let m = layout.mips[mip as usize];
+                            let mut seen = vec![0u8; (m.width * m.height) as usize];
+                            for &(p, r) in &rects {
+                                for y in r[1]..r[3] {
+                                    for x in r[0]..r[2] {
+                                        assert_eq!((start + layout.offset(mip, x, y, slice).unwrap()) / page, p, "{desc:?} mip {mip} ({x},{y})");
+                                        seen[(y * m.width + x) as usize] += 1;
+                                    }
+                                }
+                            }
+                            assert!(seen.iter().all(|&n| n == 1), "{desc:?} slice {slice} mip {mip} page {page}: an element missing or twice");
+                        }
+                    }
+                }
+            }
+        }
+        let desc = Desc { dimension: Dimension::Tex3d, width: 16, height: 16, depth: 16, mips: 1, element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S_X };
+        assert!(Layout::new(&desc).unwrap().page_rects(0, 0, 0, 4096).is_none());
     }
 
     /// Every XOR mode, on both consoles: elements tiled by `tile` sit where

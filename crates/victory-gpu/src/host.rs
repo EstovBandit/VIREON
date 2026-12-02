@@ -13794,6 +13794,9 @@ fn refresh_split_line(frames: f64) {
     if let Some(line) = crate::watch::asking_line(frames) {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::texture::ownership_line(frames) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = passes_line(frames) {
         tracing::info!("{line}");
     }

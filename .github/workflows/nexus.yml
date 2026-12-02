@@ -30,5 +30,5 @@ jobs:
         run: cargo test --locked -p victory-gpu --lib -- warp_sub_compare no_load_in_a_select gpu_written_tests cardmeter asking_runs_tests part_jobs_tests warp_card_compare shader_cache vireon_cap_tests first_upload written_spans_tests indirect_audit_tests indirect::merge frame_log --nocapture
       - name: Shader translator (the hair fold)
         run: cargo test --locked -p victory-shader --lib -- bitcode::opt
-      - name: Texture layouts (level ranges)
-        run: cargo test --locked -p victory-formats --lib -- every_element_lies_in_its_levels_range
+      - name: Texture layouts (level ranges, page rectangles)
+        run: cargo test --locked -p victory-formats --lib -- every_element_lies_in_its_levels_range page_rectangles_hold_each_element_once_in_its_page
