@@ -129,11 +129,12 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
     );
     let _ = writeln!(
         md,
-        "| Trial | Frames | Median ms | p95 | p99 | >50 ms/min | >50 ms | >100 ms | Entry >100 ms | Preparing ms | \
-         Clean checks ms | Updates ms | Textures ms | Waited ms | CPU in route | Card ms (median) | GPU coverage | \
-         GPU frames incomplete | VRAM peak MB | Dropped/frame | Counts | Why not |"
+        "| Trial | Frames | Median ms | p95 | p99 | Within 16.67 ms | >50 ms/min | >50 ms | >100 ms | Entry >100 ms | \
+         Memory on critical path p50 / p95 ms | Preparing ms | Clean checks ms | Updates ms | Textures ms | Waited ms | \
+         CPU in route | Card ms (median) | GPU coverage | GPU frames incomplete | VRAM peak MB | Dropped/frame | Counts | \
+         Why not |"
     );
-    let _ = writeln!(md, "|{}", "---|".repeat(22));
+    let _ = writeln!(md, "|{}", "---|".repeat(24));
     for t in trials {
         let r = t.counters.refresh;
         let counts = if t.excluded.is_some() { "no" } else { "yes" };
@@ -143,16 +144,19 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
                 let coverage = (s.frames > 0).then(|| s.gpu_frames as f64 * 100.0 / s.frames as f64);
                 let _ = writeln!(
                     md,
-                    "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {counts} | {why} |",
+                    "| {} | {} | {:.1} | {:.1} | {:.1} | {:.0} % | {:.1} | {} | {} | {} | {} / {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {counts} | {why} |",
                     t.tag,
                     s.frames,
                     s.median_ms,
                     s.p95_ms,
                     s.p99_ms,
+                    s.within_60_pct,
                     s.hitches_per_min(),
                     s.over_50,
                     s.over_100,
                     s.entry_over_100,
+                    opt(s.mem_crit_p50_ms, 2),
+                    opt(s.mem_crit_p95_ms, 2),
                     opt(s.preparing_ms, 1),
                     opt(r.map(|r| r[0]), 2),
                     opt(r.map(|r| r[3]), 2),
@@ -169,7 +173,7 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
             None => {
                 let _ = writeln!(
                     md,
-                    "| {} | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | {} | {} | {counts} | {why} |",
+                    "| {} | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | — | {} | {} | {counts} | {why} |",
                     t.tag,
                     opt(t.counters.vram_peak_mb, 0),
                     opt(t.counters.dropped_per_frame, 1),
@@ -188,8 +192,8 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
     }
     order.retain(|v| by.contains_key(v));
     let _ = writeln!(md, "\n## By variant (median of the trials that count)\n");
-    let _ = writeln!(md, "| Variant | Trials | Counted | Crashed | Median ms | p95 | p99 | >50 ms/min | Preparing ms | Card ms |");
-    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|");
+    let _ = writeln!(md, "| Variant | Trials | Counted | Crashed | Median ms | p95 | p99 | Within 16.67 ms | >50 ms/min | Memory critical p95 ms | Preparing ms | Card ms |");
+    let _ = writeln!(md, "|---|---|---|---|---|---|---|---|---|---|---|---|");
     fn counted<'a>(v: &[&'a Trial]) -> Vec<&'a Stats> {
         v.iter().filter(|t| t.excluded.is_none()).filter_map(|t| t.stats.as_ref()).collect()
     }
@@ -199,7 +203,7 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
         let c = counted(v);
         let _ = writeln!(
             md,
-            "| {name}{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {name}{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             if manifest.control_variant.as_deref() == Some(name.as_str()) { " (control)" } else { "" },
             v.len(),
             c.len(),
@@ -207,7 +211,9 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
             opt(of(&c, &|s| Some(s.median_ms)), 1),
             opt(of(&c, &|s| Some(s.p95_ms)), 1),
             opt(of(&c, &|s| Some(s.p99_ms)), 1),
+            opt(of(&c, &|s| Some(s.within_60_pct)), 0),
             opt(of(&c, &|s| Some(s.hitches_per_min())), 1),
+            opt(of(&c, &|s| s.mem_crit_p95_ms), 2),
             opt(of(&c, &|s| s.preparing_ms.filter(|_| s.cpu_in_route)), 1),
             opt(of(&c, &|s| s.gpu_p50_ms), 1),
         );

@@ -50,6 +50,14 @@ pub struct Stats {
     pub entry_longest_ms: f64,
     /// The CSV ended on a whole line (a run that crashed or was killed may not).
     pub complete: bool,
+    /// From the per-frame CSV (VIREON): the share of the warm route's frames within
+    /// 16.67 ms (60 fps), in percent.
+    pub within_60_pct: f64,
+    /// The frames' title-memory work on the critical path (`mem_crit_ms`, the seventh
+    /// column: memory phases of the submitting thread while the card had nothing queued), at
+    /// p50 and p95 over the warm route (ms); `None` where the CSV has no such column.
+    pub mem_crit_p50_ms: Option<f64>,
+    pub mem_crit_p95_ms: Option<f64>,
     /// From the GPU timing CSV, over the route's frames: the median card time of a frame
     /// (ms), the frames that had any, and the timed lists the card never finished writing.
     pub gpu_p50_ms: Option<f64>,
@@ -316,15 +324,18 @@ pub struct Present {
     pub title_frame: u64,
     /// The wall clock at this present, ms since 1970 (the sixth column), if written.
     pub unix_ms: Option<f64>,
+    /// The frame's title-memory work on the critical path (ms; the seventh column), if
+    /// written.
+    pub mem_crit_ms: Option<f64>,
 }
 
-/// The rows of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws[,title_frame[,unix_ms]]`),
+/// The rows of a per-frame CSV (`frame,elapsed_ms,frame_ms,draws[,title_frame[,unix_ms[,mem_crit_ms]]]`),
 /// and whether it ended on a whole line.
 pub fn presents(csv: &str) -> (Vec<Present>, bool) {
     let mut rows = Vec::new();
     for line in csv.lines().skip(1) {
         let f: Vec<&str> = line.split(',').collect();
-        if !(4..=6).contains(&f.len()) {
+        if !(4..=7).contains(&f.len()) {
             continue;
         }
         if let (Ok(frame), Ok(elapsed_ms), Ok(frame_ms), Ok(draws)) =
@@ -332,7 +343,8 @@ pub fn presents(csv: &str) -> (Vec<Present>, bool) {
         {
             let title_frame = f.get(4).and_then(|t| t.trim().parse().ok()).unwrap_or(frame);
             let unix_ms = f.get(5).and_then(|t| t.trim().parse().ok());
-            rows.push(Present { frame, elapsed_ms, frame_ms, draws, title_frame, unix_ms });
+            let mem_crit_ms = f.get(6).and_then(|t| t.trim().parse().ok());
+            rows.push(Present { frame, elapsed_ms, frame_ms, draws, title_frame, unix_ms, mem_crit_ms });
         }
     }
     (rows, csv.ends_with('\n'))
@@ -437,6 +449,10 @@ pub fn analyse_csv(csv: &str, entry: f64, log: Option<&str>, route: Option<(f64,
     let over = |v: &[f64], t: f64| v.iter().filter(|&&x| x > t).count() as u64;
     let (over_50, over_100) = (over(&ms, 50.0), over(&ms, 100.0));
     let longest = ms.iter().copied().fold(0.0, f64::max);
+    let within_60_pct = 100.0 * ms.iter().filter(|&&x| x <= 1000.0 / 60.0).count() as f64 / ms.len() as f64;
+    let mut mem: Vec<f64> = warm.iter().filter_map(|r| r.mem_crit_ms).collect();
+    mem.sort_by(f64::total_cmp);
+    let mem_at = |q: f64| (mem.len() == warm.len() && !mem.is_empty()).then(|| mem[((mem.len() - 1) as f64 * q).round() as usize]);
     ms.sort_by(f64::total_cmp);
     let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
     let entry_ms: Vec<f64> = entry_rows.iter().map(|r| r.frame_ms).collect();
@@ -485,6 +501,9 @@ pub fn analyse_csv(csv: &str, entry: f64, log: Option<&str>, route: Option<(f64,
         gpu_unsubmitted,
         cpu_in_route: route_unix.is_some(),
         route_unix,
+        within_60_pct,
+        mem_crit_p50_ms: mem_at(0.5),
+        mem_crit_p95_ms: mem_at(0.95),
     })
 }
 

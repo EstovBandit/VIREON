@@ -1345,6 +1345,7 @@ static WORKING: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::
 /// working; whether it worked until now.
 fn working(on: bool) -> bool {
     gaps::change(gaps::Change::Work(on));
+    critical::event(critical::Event::Work(on));
     let now = now_us() + 1;
     let since = WORKING[1].swap(if on { now } else { 0 }, Ordering::Relaxed);
     if since != 0 {
@@ -1411,6 +1412,7 @@ fn card_clock_watch(clock: &'static CardClock) {
         if state.0 == target && state.1.is_none() {
             state.1 = Some((std::time::Instant::now(), worked()));
             gaps::change(gaps::Change::Empty(true));
+            critical::event(critical::Event::Empty(true));
             crate::timeline::point("queue observed empty", target);
         }
     }
@@ -7809,6 +7811,7 @@ mod lazy;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
+mod critical;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
@@ -8401,6 +8404,7 @@ impl Host {
         let _ = unsafe { self.queue.Signal(&clock.fence, target) };
         if let Some((since, worked_then)) = state.1.take() {
             gaps::change(gaps::Change::Empty(false));
+            critical::event(critical::Event::Empty(false));
             crate::timeline::point("queue empty interval ends", target);
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
@@ -10569,6 +10573,7 @@ impl Host {
         let mut sub_timing = (late && submission_timing()).then(|| SubmissionTiming::new(called, runs.len(), parts.len() + 1));
         let mut next = |name| {
             stage.next(name);
+            critical::phase(name);
             if let Some(timing) = &mut sub_timing {
                 timing.next(name);
             }
@@ -13862,6 +13867,9 @@ fn refresh_split_line(frames: f64) {
         tracing::info!("{line}");
     }
     if let Some(line) = crate::texture::ownership_line(frames) {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = critical::line() {
         tracing::info!("{line}");
     }
     if let Some(line) = crate::draw::miss_line(frames) {
@@ -17225,8 +17233,11 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let now = std::time::Instant::now();
+        // The frame's memory work on the critical path ([`critical`]), taken
+        // at every present, CSV or not.
+        let mem_crit_ms = critical::frame_ms();
         if let Some(log) = &mut self.frame_log
-            && let Err(error) = log.present(now, crate::draw::drawn())
+            && let Err(error) = log.present(now, crate::draw::drawn(), mem_crit_ms)
         {
             tracing::warn!(%error, "stopped writing frame CSV");
             self.frame_log = None;

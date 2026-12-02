@@ -41,8 +41,9 @@ impl FrameLog {
         let mut file = BufWriter::new(File::create_new(path)?);
         // `title_frame`: the title's presents so far (`crate::queue::presented`), which
         // `VICTORY_GPU_CSV`'s rows name their lists by (VIREON). `unix_ms`: the wall
-        // clock, which the log's lines are stamped with.
-        writeln!(file, "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms")?;
+        // clock, which the log's lines are stamped with. `mem_crit_ms`: the frame's title-memory
+        // work while the card had nothing of ours queued (`super::critical`).
+        writeln!(file, "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms,mem_crit_ms")?;
         *OUT.lock().unwrap_or_else(|e| e.into_inner()) = Some(file);
         let unix_start_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -56,7 +57,7 @@ impl FrameLog {
         })
     }
 
-    pub(super) fn present(&mut self, now: Instant, drawn: u64) -> io::Result<()> {
+    pub(super) fn present(&mut self, now: Instant, drawn: u64, mem_crit_ms: f64) -> io::Result<()> {
         self.frame += 1;
         let elapsed = now.duration_since(self.start).as_secs_f64() * 1000.0;
         let ms = now.duration_since(self.last).as_secs_f64() * 1000.0;
@@ -66,7 +67,7 @@ impl FrameLog {
         };
         writeln!(
             file,
-            "{},{elapsed:.3},{ms:.3},{},{},{:.0}",
+            "{},{elapsed:.3},{ms:.3},{},{},{:.0},{mem_crit_ms:.3}",
             self.frame,
             drawn.saturating_sub(self.drawn),
             crate::queue::presented(),
@@ -92,8 +93,8 @@ mod tests {
         let path = dir.path().join("frames.csv");
         let start = Instant::now();
         let mut log = FrameLog::create(&path, start, 10).unwrap();
-        log.present(start + Duration::from_millis(12), 14).unwrap();
-        log.present(start + Duration::from_millis(27), 19).unwrap();
+        log.present(start + Duration::from_millis(12), 14, 0.0).unwrap();
+        log.present(start + Duration::from_millis(27), 19, 1.25).unwrap();
         let unix = log.unix_start_ms;
         let _ = log;
         finish();
@@ -102,7 +103,7 @@ mod tests {
         assert_eq!(
             csv,
             format!(
-                "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms\n1,12.000,12.000,4,0,{:.0}\n2,27.000,15.000,5,0,{:.0}\n",
+                "frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms,mem_crit_ms\n1,12.000,12.000,4,0,{:.0},0.000\n2,27.000,15.000,5,0,{:.0},1.250\n",
                 unix + 12.0,
                 unix + 27.0
             )

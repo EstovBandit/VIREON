@@ -9583,7 +9583,10 @@ mod endpoint_tests {
         // Two layers: title subresource 7 + 4 is layer 1's level 4: host 1 * 4 + 1.
         let at = |sub| map_endpoint(sub, 7, TITLE, 3, 4, 2, 1, (8, 8));
         assert_eq!(at(11).map(|e| e.0), Ok(5));
-        assert_eq!(at(14).map(|e| e.0), Err(Missing::OtherPlane));
+        // Layer 2's level 3, of a host copy of two layers.
+        assert_eq!(at(14 + 3).map(|e| e.0), Err(Missing::OtherPlane));
+        // Layer 2's level 0 is not held whatever the layers.
+        assert_eq!(at(14).map(|e| e.0), Err(Missing::NotHeld));
         // A host copy whose level is not the title's size.
         assert_eq!(map_endpoint(3, 7, TITLE, 3, 4, 1, 1, (16, 16)), Err(Missing::OtherExtent));
         // Two planes: the second plane's subresources follow the first's.
