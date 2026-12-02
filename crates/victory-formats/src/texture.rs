@@ -938,6 +938,28 @@ impl Layout {
         }
     }
 
+    /// The bytes mip `mip` of array slice `slice` lies in, from the
+    /// texture's start (VIREON): a mip of its own, its padded elements from
+    /// its offset; a mip in the tail, the whole tail block, which it shares
+    /// with the other tail mips. Every element's [`Layout::offset`] lies
+    /// inside, and mips of their own do not overlap. `None` for a 3D texture
+    /// (each depth slab holds a part of every mip: a mip is not one run) and
+    /// past the last slice.
+    pub fn level_range(&self, slice: u32, mip: u32) -> Option<std::ops::Range<u64>> {
+        let m = self.mips.get(mip as usize)?;
+        if self.desc.dimension == Dimension::Tex3d || slice >= self.slices.max(1) {
+            return None;
+        }
+        let base = u64::from(slice) * self.slice_size;
+        let (start, len) = if mip >= self.first_tail_mip || m.tail.is_some() {
+            let tail = self.mips.get(self.first_tail_mip as usize)?;
+            (tail.offset, 1u64 << self.desc.swizzle.block_log2()?)
+        } else {
+            (m.offset, u64::from(m.pitch) * u64::from(m.rows) * u64::from(self.desc.element_bytes))
+        };
+        Some(base + start..base + start + len)
+    }
+
     /// Byte offset of element (`x`, `y`) of mip `mip` in array slice or
     /// depth slice `z`. Coordinates must lie inside the mip.
     pub fn offset(&self, mip: u32, x: u32, y: u32, z: u32) -> Result<u64, Error> {
@@ -1658,6 +1680,61 @@ impl Texture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VIREON: every element of a mip lies in its [`Layout::level_range`], for arrays,
+    /// thick and thin 3D textures and mip tails, and mips of their own never overlap
+    /// (so a CPU write to one level's memory can be told from another's).
+    #[test]
+    fn every_element_lies_in_its_levels_range() {
+        let cases = [
+            (Dimension::Tex2d, 300u32, 200u32, 3u32, 4u32, Swizzle::SW_64KB_R_X),
+            (Dimension::Tex2d, 70, 50, 2, 16, Swizzle::SW_4KB_D_X),
+            (Dimension::Tex2d, 129, 65, 1, 2, Swizzle::SW_64KB_Z_X),
+            (Dimension::Tex2d, 40, 300, 5, 8, Swizzle::SW_64KB_S_X),
+            (Dimension::Tex2d, 256, 256, 1, 4, Swizzle::SW_64KB_S),
+            (Dimension::Tex2d, 33, 17, 4, 4, Swizzle::SW_4KB_S_X),
+            (Dimension::Tex3d, 64, 32, 16, 8, Swizzle::SW_64KB_S_X),
+            (Dimension::Tex3d, 20, 20, 20, 4, Swizzle::SW_4KB_S_X),
+        ];
+        for config in [PipeConfig::Pipes8Packers4, PipeConfig::Pipes32Packers8] {
+            for (dimension, width, height, depth, bytes, swizzle) in cases {
+                let deep = if dimension == Dimension::Tex3d { depth } else { 1 };
+                let mips = 32 - width.max(height).max(deep).leading_zeros();
+                let desc = Desc { dimension, width, height, depth, mips, element_bytes: bytes, block: 1, samples: 1, swizzle };
+                let mut layout = Layout::new(&desc).unwrap();
+                layout.configure_xor(config);
+                if !layout.addressable() {
+                    continue;
+                }
+                if dimension == Dimension::Tex3d {
+                    assert!(layout.level_range(0, 0).is_none(), "a 3D mip is no single run");
+                    continue;
+                }
+                let slices = depth;
+                for slice in 0..slices {
+                    let mut own: Vec<std::ops::Range<u64>> = Vec::new();
+                    for mip in 0..mips {
+                        let range = layout.level_range(slice, mip).unwrap();
+                        let m = layout.mips[mip as usize];
+                        for z in 0..m.depth {
+                            for y in 0..m.height {
+                                for x in 0..m.width {
+                                    let zz = if dimension == Dimension::Tex3d { z } else { slice };
+                                    let at = layout.offset(mip, x, y, zz).unwrap();
+                                    assert!(range.contains(&at), "{desc:?} slice {slice} mip {mip} ({x},{y},{z}) at {at} outside {range:?}");
+                                }
+                            }
+                        }
+                        if mip < layout.first_tail_mip {
+                            assert!(own.iter().all(|r| r.end <= range.start || range.end <= r.start), "{desc:?} mip {mip} overlaps");
+                            own.push(range);
+                        }
+                    }
+                }
+                assert!(layout.level_range(slices, 0).is_none());
+            }
+        }
+    }
 
     /// Every XOR mode, on both consoles: elements tiled by `tile` sit where
     /// `offset` says, and `detile` gives the rows back, for arrays, thick

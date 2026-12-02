@@ -125,6 +125,12 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// The last asking's number (VIREON): a page written after now has a higher
+/// one ([`writes_since`] of it says so).
+pub(crate) fn asking_now() -> u64 {
+    ASKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Page ranges `(first, last)` of memory of ours that only its owner writes,
 /// and whose owner tells every write ([`owner_wrote`]): the kernel is not
 /// asked about them, the journal alone answers.

@@ -1568,10 +1568,17 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             // A destination made level by level gets its levels' memory
             // ahead of this list (`crate::tiles`).
             crate::texture::card_writes(list, dst, to, None);
-            crate::texture::host_written(dst);
-            list.note_gpu_written(dst, None);
-            crate::texture::host_write_listed(list, dst);
             if same {
+                // Nothing written: the destination keeps what it had, and
+                // takes the source's host-written note, as they share a
+                // host texture (an upload of it from title memory would lay
+                // stale bytes over what the host GPU put there). VIREON: the
+                // host copy's own record (`GpuWritten`) is one object for
+                // both, and nothing new is recorded in it.
+                if crate::texture::host_wrote(src as usize) {
+                    crate::texture::host_written(dst);
+                    crate::texture::host_write_listed(list, dst);
+                }
                 SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| {
@@ -1583,6 +1590,9 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                 });
                 return;
             }
+            crate::texture::host_written(dst);
+            list.note_gpu_written(dst, crate::texture::Written::Whole);
+            crate::texture::host_write_listed(list, dst);
             ensure_state(list, dst, COPY_DEST);
             ensure_state(list, src, COPY_SOURCE);
             #[cfg(feature = "diagnostics")]
@@ -1619,7 +1629,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
                     continue;
                 }
                 crate::texture::host_written(twin);
-                list.note_gpu_written(twin, None);
+                list.note_gpu_written(twin, crate::texture::Written::Whole);
                 crate::texture::host_write_listed(list, twin);
                 ensure_state(list, twin, COPY_DEST);
                 // SAFETY: an open list; live textures laid out alike.
@@ -1648,6 +1658,34 @@ pub(crate) struct CopyLocation {
     resource: This,
     kind: u32,
     footprint: crate::resource::PlacedFootprint,
+}
+
+/// The texels `[x0, y0, x1, y1)` a region copy to (`x`, `y`, `z`) writes
+/// of its destination subresource, if it is of one depth slice and its
+/// source's size is known (VIREON, for [`crate::texture::Written::Region`]):
+/// the source box's, else the source footprint's, else the source
+/// subresource's level. `None`: the whole subresource is counted.
+#[cfg(windows)]
+fn copy_region(src: &CopyLocation, x: u32, y: u32, z: u32, source_box: *const [u32; 6]) -> Option<[u32; 4]> {
+    const FOOTPRINT: u32 = 1;
+    // SAFETY: the title's box or null.
+    let (w, h, d) = match unsafe { source_box.as_ref() } {
+        Some(b) => (b[3].checked_sub(b[0])?, b[4].checked_sub(b[1])?, b[5].checked_sub(b[2])?),
+        None if src.kind == FOOTPRINT => src.footprint.extent(),
+        None => {
+            let (texture, sub) = crate::resource::host_target(src.resource, src.footprint.offset as u32)?;
+            // SAFETY: a live texture.
+            let desc = unsafe { texture.GetDesc() };
+            let level = sub % u32::from(desc.MipLevels).max(1);
+            let deep = if desc.Dimension == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                (u32::from(desc.DepthOrArraySize) >> level).max(1)
+            } else {
+                1
+            };
+            ((u32::try_from(desc.Width).ok()? >> level).max(1), (desc.Height >> level).max(1), deep)
+        }
+    };
+    (z == 0 && d <= 1 && w > 0 && h > 0).then(|| [x, y, x.saturating_add(w), y.saturating_add(h)])
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -1822,17 +1860,25 @@ extern "system" fn copy_texture_region(
         // of its result into a block-compressed texture of that kind, and
         // a copy into a level without memory is dropped.
         crate::texture::card_writes(list, dst.resource, to, Some(dst.footprint.offset as u32));
-        crate::texture::host_written(dst.resource);
-        // By level ([`crate::texture::GpuWritten`]); every level where the
-        // host's index is not known.
-        list.note_gpu_written(dst.resource, crate::resource::host_target(dst.resource, dst.footprint.offset as u32).map(|(_, sub)| sub));
         #[cfg(feature = "diagnostics")]
         laps.lap(3);
-        crate::texture::host_write_listed(list, dst.resource);
         if same {
+            // As for a whole copy: nothing written, the source's note taken.
+            if crate::texture::host_wrote(src.resource as usize) {
+                crate::texture::host_written(dst.resource);
+                crate::texture::host_write_listed(list, dst.resource);
+            }
             SELF_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return;
         }
+        crate::texture::host_written(dst.resource);
+        // What of it, by subresource and region ([`crate::texture::GpuWritten`]);
+        // a copy whose host subresource is not known is unresolved.
+        let region = copy_region(&src, x, y, z, source_box);
+        let written = crate::resource::host_target(dst.resource, dst.footprint.offset as u32)
+            .map_or(crate::texture::Written::Unresolved, |(_, sub)| crate::texture::Written::Region { sub, rect: region });
+        list.note_gpu_written(dst.resource, written);
+        crate::texture::host_write_listed(list, dst.resource);
         ensure_state(list, dst.resource, COPY_DEST);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
@@ -1904,7 +1950,7 @@ extern "system" fn copy_texture_region(
                 continue;
             };
             crate::texture::host_written(twin);
-            list.note_gpu_written(twin, Some(host_sub));
+            list.note_gpu_written(twin, crate::texture::Written::Region { sub: host_sub, rect: region });
             crate::texture::host_write_listed(list, twin);
             ensure_state(list, twin, COPY_DEST);
             let mut location = dst;
@@ -2062,7 +2108,11 @@ extern "system" fn resolve(
         ensure_state(list, dst, RESOLVE_DEST);
         ensure_state(list, src, RESOLVE_SOURCE);
         crate::texture::host_written(dst);
-        list.note_gpu_written(dst, crate::resource::host_target(dst, dst_sub).map(|(_, sub)| sub));
+        list.note_gpu_written(
+            dst,
+            crate::resource::host_target(dst, dst_sub)
+                .map_or(crate::texture::Written::Unresolved, |(_, sub)| crate::texture::Written::Region { sub, rect: None }),
+        );
         crate::texture::host_write_listed(list, dst);
         #[cfg(feature = "diagnostics")]
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));

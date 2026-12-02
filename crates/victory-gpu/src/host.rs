@@ -4869,7 +4869,7 @@ struct Deferred {
     /// subresources `crate::texture::GpuWritten::record` gave: told to the
     /// host copy once more when the list is submitted, after its own uploads
     /// are decided ([`HostList::note_gpu_written`]).
-    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, u64)>,
+    copied_into: Vec<(std::sync::Arc<crate::resource::HostTexture>, crate::texture::Recorded)>,
     /// Title textures whose staging buffer the list's prelude detiles on the
     /// card before the list copies from it (`crate::gpudetile`).
     detiles: Vec<std::sync::Arc<crate::texture::Staging>>,
@@ -13321,22 +13321,22 @@ impl HostList {
     /// submitted, for the uploads of the lists submitted after it
     /// (`crate::texture::PreludeUpload::finish_refresh`). The list holds the
     /// host copy until it is reset. From lobomfz/VIctory-xmem.
-    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, sub: Option<u32>) {
+    pub(crate) fn note_gpu_written(&self, resource: crate::object::This, written: crate::texture::Written) {
         if !crate::texture::keep_gpu_written() {
             return;
         }
         let Some(copy) = crate::resource::made_copy(resource) else {
             return;
         };
-        let written = copy.gpu_written.record(sub);
-        if written == 0 {
+        let recorded = copy.gpu_written.record(written);
+        if recorded == crate::texture::Recorded::default() {
             return;
         }
         let mut deferred = self.deferred();
         match deferred.copied_into.last_mut() {
             // (A bake copies level after level into one texture.)
-            Some((last, mask)) if std::sync::Arc::ptr_eq(last, &copy) => *mask |= written,
-            _ => deferred.copied_into.push((copy, written)),
+            Some((last, rec)) if std::sync::Arc::ptr_eq(last, &copy) => rec.join(recorded),
+            _ => deferred.copied_into.push((copy, recorded)),
         }
     }
 
@@ -13350,7 +13350,7 @@ impl HostList {
     /// resolves write is the host's for every list submitted after it.
     fn submit_gpu_written(&self) {
         for (copy, written) in &self.deferred().copied_into {
-            copy.gpu_written.submit(*written);
+            copy.gpu_written.submit(written);
         }
     }
 

@@ -1415,7 +1415,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize, spared: 0 });
+        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand, resource: resource as usize, owned: Vec::new() });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
@@ -1536,10 +1536,11 @@ pub(crate) struct PreludeUpload {
     /// The title's texture, for the check at submission that the host has
     /// not written it since the list was recorded ([`host_written`]).
     resource: usize,
-    /// The staging buffer's parts this upload leaves out, a bit each: the
-    /// subresources lists submitted before its own copied into
-    /// ([`GpuWritten`]; set by [`PreludeUpload::finish_refresh`]).
-    spared: u64,
+    /// Per part of the staging buffer, what lists submitted before its own
+    /// copied into it ([`GpuWritten`]; set by
+    /// [`PreludeUpload::finish_refresh`]): a part owned whole is left out,
+    /// one owned in rectangles is uploaded around them.
+    owned: Vec<Owned>,
 }
 
 /// `VICTORY_KEEP_GPU_WRITTEN` (on by default; `0`: off, the whole texture as
@@ -1557,39 +1558,95 @@ pub(crate) fn keep_gpu_written() -> bool {
     })
 }
 
-/// What lists' copies and resolves write of a host copy on the host GPU, a
-/// bit for each subresource: title memory never has those bytes (on the
-/// console the GPU wrote that memory itself), so an upload from title memory
-/// over them puts back whatever the memory held before.
+/// What a copy or resolve into a host texture writes, as its list records it
+/// (VIREON): told apart, so that a copy whose place could not be worked out
+/// is not taken for one that wrote everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// Every subresource (a whole-resource copy).
+    Whole,
+    /// Host subresource `sub`: all of it (`rect` none), or the texels
+    /// `[x0, y0, x1, y1)` of it (a region copy into part of a level).
+    Region { sub: u32, rect: Option<[u32; 4]> },
+    /// A subresource whose place in the host copy is not known (another
+    /// layout, a level the host copy does not hold): nothing is told apart
+    /// for this texture any more, and it keeps the whole-texture rule.
+    Unresolved,
+}
+
+/// What lists' copies and resolves write of a host copy on the host GPU, by
+/// subresource: title memory never has those bytes (on the console the GPU
+/// wrote that memory itself), so an upload from title memory over them puts
+/// back whatever the memory held before.
 ///
 /// Lists are recorded on many threads and submitted in the title's order, so
 /// there are two times to know it at. When a list asks for an upload
-/// ([`upload_from`]) the copies recorded so far are known, whichever list
-/// they are in: a texture they write whole needs no upload any more. When a
-/// list is submitted the copies of the lists submitted before it are known,
-/// and those are the ones that run before its upload would: the upload
-/// leaves their levels out ([`PreludeUpload::finish_refresh`]).
+/// ([`upload_from`]) the copies recorded so far are known. When a list is
+/// submitted the copies of the lists submitted before it are known, and
+/// those are the ones that run before its upload would: the upload leaves
+/// what they wrote out ([`PreludeUpload::finish_refresh`]).
 ///
-/// It is kept with the host copy, which the lists that name it hold: a
-/// texture the title makes where a released one was starts with nothing
-/// written. Bits are never taken back.
-///
-/// shortcut: a copy into part of a level counts as the whole level. Of a
-/// host copy of more than 64 subresources (long arrays) nothing is told
-/// apart: it is left alone whole once a copy into it is recorded, as before.
-/// From lobomfz/VIctory-xmem (`VICTORY_KEEP_GPU_WRITTEN`).
+/// VIREON, after lobomfz/VIctory-xmem's: subresources past the 64th are told
+/// apart too (the words are made at the first copy, as many as the texture
+/// has); a copy into part of a level keeps that part only, as rectangles,
+/// and the upload brings the rest of the level around them; a copy whose
+/// place is unknown leaves the texture on the whole-texture rule; and the
+/// rest of a level written in part is uploaded only once the title writes
+/// that level after the copy's submission ([`PreludeUpload::rewritten_around`]).
 pub(crate) struct GpuWritten {
-    /// The subresources recorded copies and resolves write.
-    recorded: std::sync::atomic::AtomicU64,
-    /// Those of them whose lists were submitted.
-    submitted: std::sync::atomic::AtomicU64,
-    /// The first level from which on `recorded` has every level of every
-    /// layer; `levels`: none.
+    /// Per 64 subresources: those whole ones recorded copies write, and
+    /// those of submitted lists. Made at the first copy.
+    words: std::sync::OnceLock<Box<[(AtomicU64, AtomicU64)]>>,
+    /// Subresources written in part: per subresource, the rectangles of
+    /// recorded copies and of submitted ones.
+    parts: Mutex<std::collections::BTreeMap<u32, (Vec<[u32; 4]>, Vec<[u32; 4]>)>>,
+    /// A copy whose place was not known was recorded ([`Written::Unresolved`]).
+    unresolved: std::sync::atomic::AtomicBool,
+    /// Whether any copy was recorded.
+    any: std::sync::atomic::AtomicBool,
+    /// The write-watch asking current when a copy's list was last submitted
+    /// (`crate::watch::asking_now`): title writes after it are newer than
+    /// what the copies wrote.
+    owned_at: AtomicU64,
+    /// The first level from which on every level of every layer is written
+    /// whole by recorded copies; `levels`: none.
     whole_from: std::sync::atomic::AtomicU32,
     /// The levels of a layer and the layers (a volume's slices are one):
     /// level `l` of layer `a` is subresource `a * levels + l`.
     levels: u32,
     layers: u32,
+    /// Level 0's size in texels, for telling a rectangle that covers its
+    /// level from one that does not.
+    size: (u32, u32),
+}
+
+use std::sync::atomic::AtomicU64;
+
+/// What one list's copies record into one host copy, given back to it when
+/// the list is submitted ([`GpuWritten::submit`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Recorded {
+    /// Whole subresources: word index and bits.
+    words: Vec<(usize, u64)>,
+    /// Parts of subresources.
+    rects: Vec<(u32, [u32; 4])>,
+}
+
+impl Recorded {
+    fn is_empty(&self) -> bool {
+        self.words.is_empty() && self.rects.is_empty()
+    }
+
+    /// Joins `other` into this one.
+    pub(crate) fn join(&mut self, other: Recorded) {
+        for (w, bits) in other.words {
+            match self.words.iter_mut().find(|e| e.0 == w) {
+                Some(e) => e.1 |= bits,
+                None => self.words.push((w, bits)),
+            }
+        }
+        self.rects.extend(other.rects);
+    }
 }
 
 impl GpuWritten {
@@ -1597,100 +1654,229 @@ impl GpuWritten {
     pub(crate) fn of(d: &D3D12_RESOURCE_DESC) -> GpuWritten {
         let levels = u32::from(d.MipLevels).max(1);
         GpuWritten {
-            recorded: Default::default(),
-            submitted: Default::default(),
+            words: std::sync::OnceLock::new(),
+            parts: Mutex::new(Default::default()),
+            unresolved: Default::default(),
+            any: Default::default(),
+            owned_at: AtomicU64::new(0),
             whole_from: std::sync::atomic::AtomicU32::new(levels),
             levels,
             layers: if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize).max(1) },
+            size: (u32::try_from(d.Width).unwrap_or(u32::MAX), d.Height.max(1)),
         }
     }
 
-    /// Every subresource; 0 if there are more than 64.
-    fn all(&self) -> u64 {
-        match self.levels * self.layers {
-            count @ ..=64 => low_bits(count as usize),
-            _ => 0,
-        }
+    fn count(&self) -> u32 {
+        self.levels * self.layers
     }
 
-    /// Whether any copy or resolve into it was recorded and told apart.
+    fn words(&self) -> &[(AtomicU64, AtomicU64)] {
+        self.words.get_or_init(|| (0..self.count().div_ceil(64)).map(|_| Default::default()).collect())
+    }
+
+    /// The size in texels of host subresource `sub`'s level.
+    fn level_size(&self, sub: u32) -> (u32, u32) {
+        let level = sub % self.levels;
+        ((self.size.0 >> level).max(1), (self.size.1 >> level).max(1))
+    }
+
+    /// Whether copies were recorded and every one of them told apart.
     fn told(&self) -> bool {
-        self.recorded.load(std::sync::atomic::Ordering::Relaxed) != 0
+        self.any.load(std::sync::atomic::Ordering::Relaxed) && !self.unresolved.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// A list records a copy or resolve into host subresource `sub` (`None`:
-    /// into every one). Returns the bits to [`GpuWritten::submit`] when that
-    /// list is submitted; 0 if there is nothing to keep of it.
-    pub(crate) fn record(&self, sub: Option<u32>) -> u64 {
+    /// A list records a copy or resolve that writes `written`. Returns what to
+    /// give back to [`GpuWritten::submit`] when that list is submitted.
+    pub(crate) fn record(&self, written: Written) -> Recorded {
         use std::sync::atomic::Ordering::Relaxed;
-        let all = self.all();
-        let written = match sub {
-            None => all,
-            Some(sub) if sub < self.levels * self.layers => all & 1u64.checked_shl(sub).unwrap_or(0),
-            // Another plane's (a planar format's second): uploads bring plane 0 only.
-            Some(_) => 0,
+        let mut out = Recorded::default();
+        let whole_sub = |sub: u32, out: &mut Recorded| {
+            out.words.push(((sub / 64) as usize, 1u64 << (sub % 64)));
         };
-        if written == 0 {
-            return 0;
+        match written {
+            Written::Unresolved => {
+                self.unresolved.store(true, Relaxed);
+                self.any.store(true, Relaxed);
+                return out;
+            }
+            Written::Whole => (0..self.count()).for_each(|sub| whole_sub(sub, &mut out)),
+            Written::Region { sub, .. } if sub >= self.count() => {
+                // Another plane's (a planar format's second): uploads bring plane 0 only.
+                return out;
+            }
+            Written::Region { sub, rect: None } => whole_sub(sub, &mut out),
+            Written::Region { sub, rect: Some(r) } => {
+                let (w, h) = self.level_size(sub);
+                let r = [r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h)];
+                if r[0] == 0 && r[1] == 0 && r[2] >= w && r[3] >= h {
+                    whole_sub(sub, &mut out);
+                } else if r[0] < r[2] && r[1] < r[3] {
+                    out.rects.push((sub, r));
+                }
+            }
         }
-        let before = self.recorded.fetch_or(written, Relaxed);
-        let now = before | written;
-        if now != before {
+        // Join the words of one index.
+        let mut joined = Recorded::default();
+        joined.join(Recorded { words: out.words, rects: out.rects });
+        let words = self.words();
+        let mut grew = false;
+        for &(w, bits) in &joined.words {
+            let before = words[w].0.fetch_or(bits, Relaxed);
+            grew |= before | bits != before;
+        }
+        if !joined.rects.is_empty() {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            for &(sub, r) in &joined.rects {
+                parts.entry(sub).or_default().0.push(r);
+            }
+        }
+        if grew {
             let mut from = self.levels;
-            while from > 0 && (0..self.layers).all(|a| now & (1 << (a * self.levels + from - 1)) != 0) {
+            while from > 0 && (0..self.layers).all(|a| self.recorded_whole(a * self.levels + from - 1)) {
                 from -= 1;
             }
             // (Bits are only added, so the least any thread found holds.)
             self.whole_from.fetch_min(from, Relaxed);
         }
-        written
+        if !joined.is_empty() {
+            self.any.store(true, Relaxed);
+        }
+        joined
     }
 
-    /// The list that recorded copies or resolves into `written`
-    /// ([`GpuWritten::record`]) is submitted.
-    pub(crate) fn submit(&self, written: u64) {
-        self.submitted.fetch_or(written, std::sync::atomic::Ordering::Relaxed);
+    fn recorded_whole(&self, sub: u32) -> bool {
+        self.words.get().is_some_and(|w| w[(sub / 64) as usize].0.load(std::sync::atomic::Ordering::Relaxed) & 1 << (sub % 64) != 0)
     }
 
-    /// Of the `count` subresources from `first` on, those that copies and
-    /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
-    fn submitted_of(&self, first: u32, count: usize) -> u64 {
-        let written = self.submitted.load(std::sync::atomic::Ordering::Relaxed);
-        written.checked_shr(first).unwrap_or(0) & low_bits(count)
+    fn submitted_whole(&self, sub: u32) -> bool {
+        self.words.get().is_some_and(|w| w[(sub / 64) as usize].1.load(std::sync::atomic::Ordering::Relaxed) & 1 << (sub % 64) != 0)
+    }
+
+    /// The list that recorded `written` ([`GpuWritten::record`]) is submitted.
+    pub(crate) fn submit(&self, written: &Recorded) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if written.is_empty() {
+            return;
+        }
+        let words = self.words();
+        for &(w, bits) in &written.words {
+            words[w].1.fetch_or(bits, Relaxed);
+        }
+        if !written.rects.is_empty() {
+            let mut parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+            for &(sub, r) in &written.rects {
+                parts.entry(sub).or_default().1.push(r);
+            }
+        }
+        self.owned_at.store(crate::watch::asking_now(), Relaxed);
+    }
+
+    /// What of `count` subresources from `first` on lists submitted so far
+    /// wrote: per subresource, nothing, all of it, or rectangles of it.
+    fn submitted_of(&self, first: u32, count: usize) -> Vec<Owned> {
+        let parts = self.parts.lock().unwrap_or_else(|e| e.into_inner());
+        (0..count as u32)
+            .map(|i| first + i)
+            .map(|sub| {
+                if sub >= self.count() {
+                    Owned::None
+                } else if self.submitted_whole(sub) {
+                    Owned::Whole
+                } else {
+                    match parts.get(&sub).filter(|p| !p.1.is_empty()) {
+                        Some(p) => Owned::Rects(p.1.clone()),
+                        None => Owned::None,
+                    }
+                }
+            })
+            .collect()
     }
 }
 
-/// The lowest `count` bits (all 64 from there on).
-fn low_bits(count: usize) -> u64 {
-    if count >= 64 { u64::MAX } else { (1 << count) - 1 }
+/// What a subresource of a host copy holds of the host GPU's writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Owned {
+    None,
+    Whole,
+    /// These texel rectangles `[x0, y0, x1, y1)`.
+    Rects(Vec<[u32; 4]>),
+}
+
+/// Since the start: uploads of levels the host GPU wrote in part, made
+/// around its rectangles because the title wrote the level since
+/// ([`PreludeUpload::rewritten_around`]).
+static AROUND: AtomicU64 = AtomicU64::new(0);
+
+/// The parts of a `w` x `h` level that no rectangle of `rects` covers, as
+/// disjoint rectangles `[x0, y0, x1, y1)`: bands between the rectangles'
+/// edges, each cut where the rectangles that span it are. Edges stay where
+/// the rectangles put them (block-aligned if they are).
+pub(crate) fn uncovered(w: u32, h: u32, rects: &[[u32; 4]]) -> Vec<[u32; 4]> {
+    let rects: Vec<[u32; 4]> = rects
+        .iter()
+        .map(|r| [r[0].min(w), r[1].min(h), r[2].min(w), r[3].min(h)])
+        .filter(|r| r[0] < r[2] && r[1] < r[3])
+        .collect();
+    let mut ys: Vec<u32> = vec![0, h];
+    for r in &rects {
+        ys.push(r[1]);
+        ys.push(r[3]);
+    }
+    ys.sort_unstable();
+    ys.dedup();
+    let mut out: Vec<[u32; 4]> = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut spans: Vec<(u32, u32)> = rects.iter().filter(|r| r[1] <= y0 && r[3] >= y1).map(|r| (r[0], r[2])).collect();
+        spans.sort_unstable();
+        let mut x = 0;
+        for (a, b) in spans {
+            if a > x {
+                out.push([x, y0, a, y1]);
+            }
+            x = x.max(b);
+        }
+        if x < w {
+            out.push([x, y0, w, y1]);
+        }
+    }
+    // Bands of the same cut one under another: one rectangle.
+    let mut joined: Vec<[u32; 4]> = Vec::with_capacity(out.len());
+    for r in out {
+        match joined.iter_mut().rev().find(|j| j[0] == r[0] && j[2] == r[2] && j[3] == r[1]) {
+            Some(j) => j[3] = r[3],
+            None => joined.push(r),
+        }
+    }
+    joined
 }
 
 /// Whether an upload of the levels from `first` (the title's level) on of
-/// `resource`, a texture the host copied into, still has a level to bring:
-/// one that no recorded copy or resolve writes, or one whose copy's list is
-/// not submitted yet. Not where nothing is told apart ([`GpuWritten`]: more
-/// than 64 subresources, or written by host work of another kind,
+/// `resource`, a texture the host copied into, still has something to
+/// bring: a subresource that recorded copies do not write whole, or one
+/// whose copy's list is not submitted yet. Not where nothing is told apart
+/// (a copy of unknown place, or host work of another kind,
 /// `crate::external::output_written`): those are left alone whole, as before.
 fn title_levels_left(resource: This, first: u32) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
     crate::resource::made_copy(resource).is_some_and(|copy| {
         let written = &copy.gpu_written;
-        if !written.told() || written.all() == 0 {
+        if !written.told() {
             return false;
         }
         // (The upload begins at the host copy's first level at least.)
         let first = first.saturating_sub(copy.base).min(written.levels - 1);
-        let count = (written.levels - first) as usize;
         written.whole_from.load(Relaxed) > first
-            || (0..written.layers).any(|layer| written.submitted_of(layer * written.levels + first, count) != low_bits(count))
+            || (0..written.layers).any(|layer| (first..written.levels).any(|l| !written.submitted_whole(layer * written.levels + l)))
     })
 }
 
-/// Whether an upload copies its staging buffer's part `i`: not one of the
-/// `spared`, those lists submitted before its own copied into
-/// ([`GpuWritten`]; never one past the 64th).
-fn part_sent(i: usize, spared: u64) -> bool {
-    i >= 64 || spared & (1 << i) == 0
+/// Whether an upload copies its staging buffer's part `i` whole: no list
+/// submitted before its own copied into it ([`GpuWritten`]; what
+/// [`PreludeUpload::record`] does, for the tests).
+#[cfg(test)]
+fn part_sent(i: usize, owned: &[Owned]) -> bool {
+    owned.get(i).is_none_or(|o| *o == Owned::None)
 }
 
 /// Counts an upload [`keep_gpu_written`] left `left` of `parts`
@@ -1746,13 +1932,16 @@ impl PreludeUpload {
         if keep_gpu_written() && self.copy.gpu_written.told() {
             let parts = self.staging.footprints.len();
             let first = self.staging.first - self.staging.level0;
-            self.spared = self.copy.gpu_written.submitted_of(first, parts);
-            if self.spared != 0 && self.spared == low_bits(parts) {
+            self.owned = self.copy.gpu_written.submitted_of(first, parts);
+            self.rewritten_around(first);
+            let whole = self.owned.iter().filter(|o| **o == Owned::Whole).count();
+            if whole == parts {
                 spared_upload(self, parts, parts);
                 return None;
             }
-            if self.spared != 0 {
-                spared_upload(self, (self.spared & low_bits(parts)).count_ones() as usize, parts);
+            let held = self.owned.iter().filter(|o| **o != Owned::None).count();
+            if held != 0 {
+                spared_upload(self, held, parts);
             }
         } else
         // The host wrote the texture (a bake's copy into it) after this list
@@ -1810,6 +1999,39 @@ impl PreludeUpload {
         Some(first_upload)
     }
 
+    /// Of [`PreludeUpload::owned`], the levels the host GPU wrote in part:
+    /// uploaded around its rectangles only if the title wrote that level's
+    /// memory after the copies were submitted (its new bytes, the
+    /// neighbours of a baked atlas block, say); else left out whole, as
+    /// before. Untouched, the rest of such a level is whatever title memory
+    /// held (another texture's bytes: coloured specks on faces, run n04),
+    /// which the first copy zeroed (`VICTORY_COPY_OVER_TITLE`). A level the
+    /// GPU wrote whole stays the host's: title memory never had its bytes,
+    /// and a write of part of it says nothing of the rest. A 3D texture's
+    /// level is no single run of memory, and memory the write watch cannot
+    /// answer for says nothing: those are left out whole.
+    fn rewritten_around(&mut self, first: u32) {
+        let written = &self.copy.gpu_written;
+        let since = written.owned_at.load(std::sync::atomic::Ordering::Relaxed);
+        let start = self.staging.memory as usize;
+        for (i, owned) in self.owned.iter_mut().enumerate() {
+            if !matches!(owned, Owned::Rects(_)) {
+                continue;
+            }
+            let sub = first + i as u32;
+            let (level, layer) = (sub % written.levels, sub / written.levels);
+            let rewritten = self.staging.layout.level_range(layer, level + self.copy.base).is_some_and(|range| {
+                let (a, b) = (start + range.start as usize, start + range.end as usize);
+                crate::watch::writes_since(a, b, false, since).is_some_and(|(_, changed)| changed)
+            });
+            if rewritten {
+                AROUND.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                *owned = Owned::Whole;
+            }
+        }
+    }
+
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
@@ -1817,10 +2039,13 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
-            // A level the host GPU copied into is the host's ([`GpuWritten`]).
-            if !part_sent(i, self.spared) {
-                continue;
-            }
+            // A level the host GPU copied into is the host's ([`GpuWritten`]);
+            // of one it copied into in part, the rest is uploaded.
+            let boxes = match self.owned.get(i) {
+                Some(Owned::Whole) => continue,
+                Some(Owned::Rects(rects)) => Some(uncovered(footprint.Footprint.Width, footprint.Footprint.Height, rects)),
+                _ => None,
+            };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1829,6 +2054,26 @@ impl PreludeUpload {
                     SubresourceIndex: self.staging.first - self.staging.level0 + i as u32,
                 },
             };
+            if let Some(boxes) = boxes {
+                let from = D3D12_TEXTURE_COPY_LOCATION {
+                    // SAFETY: as above.
+                    pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: self.staging.copy_base() + footprint.Offset,
+                            ..*footprint
+                        },
+                    },
+                };
+                for b in boxes {
+                    let area = D3D12_BOX { left: b[0], top: b[1], front: 0, right: b[2], bottom: b[3], back: 1 };
+                    // SAFETY: an open list; both locations name live resources; the box
+                    // lies inside the footprint, at the edges of the GPU's rectangles.
+                    unsafe { list.CopyTextureRegion(&to, b[0], b[1], 0, &from, Some(&area)) };
+                }
+                continue;
+            }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
                 pResource: unsafe { std::mem::transmute_copy(self.staging.copy_source()) },
@@ -4489,91 +4734,161 @@ mod spare_linear_tests {
     }
 }
 
-/// From lobomfz/VIctory-xmem's tests of the same rule.
+/// From lobomfz/VIctory-xmem's tests of the same rule, and VIREON's for regions, unknown
+/// places and long arrays.
 #[cfg(test)]
 mod gpu_written_tests {
-    use super::{GpuWritten, low_bits, part_sent};
+    use super::{GpuWritten, Owned, Written, part_sent, uncovered};
     use std::sync::atomic::Ordering::Relaxed;
     use windows::Win32::Graphics::Direct3D12::*;
 
-    fn texture(levels: u16, layers: u16) -> GpuWritten {
+    fn texture(size: u32, levels: u16, layers: u16) -> GpuWritten {
         GpuWritten::of(&D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 256,
-            Height: 256,
+            Width: u64::from(size),
+            Height: size,
             DepthOrArraySize: layers,
             MipLevels: levels,
             ..Default::default()
         })
     }
 
-    /// The baked decoration (256x256, nine levels): a draw list asks for its
-    /// upload, a bake list recorded after it copies level after level and is
-    /// submitted first. Only once the bake is submitted does the draw list's
-    /// upload leave the levels out, all of them.
+    fn level(sub: u32) -> Written {
+        Written::Region { sub, rect: None }
+    }
+
+    /// The baked decoration (256x256, nine levels): a draw list asks for its upload, a bake
+    /// list recorded after it copies level after level and is submitted first. Recorded, not
+    /// submitted: the upload brings everything (it runs before the copies); submitted: it
+    /// leaves every level out.
     #[test]
     fn a_bake_recorded_later_and_submitted_first_keeps_every_level() {
-        let written = texture(9, 1);
+        let written = texture(256, 9, 1);
         assert!(!written.told());
-        assert_eq!(written.submitted_of(0, 9), 0);
-        let mut of_the_list = 0;
-        for level in 0..9 {
-            assert_eq!(written.whole_from.load(Relaxed), 9, "level {level}");
-            of_the_list |= written.record(Some(level));
+        let mut of_the_list = super::Recorded::default();
+        for l in 0..9 {
+            assert_eq!(written.whole_from.load(Relaxed), 9, "level {l}");
+            of_the_list.join(written.record(level(l)));
         }
         assert!(written.told());
-        assert_eq!(of_the_list, 0x1ff);
         assert_eq!(written.whole_from.load(Relaxed), 0);
-        // Recorded, not submitted: an upload submitted now runs before it.
-        assert_eq!(written.submitted_of(0, 9), 0);
-        written.submit(of_the_list);
-        assert_eq!(written.submitted_of(0, 9), low_bits(9));
-        assert!((0..9).all(|i| !part_sent(i, low_bits(9))));
+        assert!(written.submitted_of(0, 9).iter().all(|o| *o == Owned::None), "the list order: not submitted yet");
+        written.submit(&of_the_list);
+        let owned = written.submitted_of(0, 9);
+        assert!(owned.iter().all(|o| *o == Owned::Whole));
+        assert!((0..9).all(|i| !part_sent(i, &owned)));
     }
 
-    /// A texture streamed bigger (twelve levels): the title reads the three
-    /// large levels into memory and copies the nine small ones from the
-    /// smaller texture. The upload brings the large levels and leaves the
-    /// copied ones out (the coarse rule uploaded none of them: three blank
-    /// levels, the ones drawn close up).
+    /// A texture streamed bigger (twelve levels): the title reads the three large levels into
+    /// memory and copies the nine small ones. The upload brings the large levels only.
     #[test]
     fn a_texture_streamed_bigger_is_uploaded_but_for_its_copied_levels() {
-        let written = texture(12, 1);
-        let mut of_the_list = 0;
-        for level in (3..12).rev() {
-            of_the_list |= written.record(Some(level));
+        let written = texture(2048, 12, 1);
+        let mut rec = super::Recorded::default();
+        for l in (3..12).rev() {
+            rec.join(written.record(level(l)));
         }
         assert_eq!(written.whole_from.load(Relaxed), 3);
-        written.submit(of_the_list);
-        let spared = written.submitted_of(0, 12);
-        assert_eq!(spared, 0xff8);
-        let sent: Vec<usize> = (0..12).filter(|&i| part_sent(i, spared)).collect();
+        written.submit(&rec);
+        let owned = written.submitted_of(0, 12);
+        let sent: Vec<usize> = (0..12).filter(|&i| part_sent(i, &owned)).collect();
         assert_eq!(sent, [0, 1, 2]);
-        // A staging buffer that begins at the host copy's level 2: its part 0
-        // is that level, its part 1 the first copied one.
-        assert_eq!(written.submitted_of(2, 10), 0x3fe);
+        // A staging buffer that begins at the host copy's level 2: its part 1 is copied.
+        let from_two = written.submitted_of(2, 10);
+        assert_eq!((from_two[0].clone(), from_two[1].clone()), (Owned::None, Owned::Whole));
     }
 
-    /// Layers: whole from a level on only when every layer has it; a copy of
-    /// the whole texture writes every subresource; another plane's
-    /// subresources are no upload's; past 64 subresources nothing is told
-    /// apart.
+    /// A bake into one 256x256 block of a 2048x2048 atlas: only that block is the GPU's; the
+    /// untouched neighbouring blocks are the title's (uploaded around the block once the title
+    /// writes them), and the upload's boxes never touch the block. A rectangle that covers the
+    /// level is the whole level.
     #[test]
-    fn layers_planes_and_whole_copies() {
-        let cube = texture(3, 6);
+    fn untouched_neighbouring_atlas_blocks_stay_the_titles() {
+        let atlas = texture(2048, 1, 1);
+        let rec = atlas.record(Written::Region { sub: 0, rect: Some([512, 512, 768, 768]) });
+        atlas.submit(&rec);
+        let owned = atlas.submitted_of(0, 1);
+        let Owned::Rects(rects) = &owned[0] else { panic!("{owned:?}") };
+        assert_eq!(rects, &vec![[512, 512, 768, 768]]);
+        assert!(!part_sent(0, &owned), "not uploaded whole");
+        let boxes = uncovered(2048, 2048, rects);
+        let area: u64 = boxes.iter().map(|b| u64::from(b[2] - b[0]) * u64::from(b[3] - b[1])).sum();
+        assert_eq!(area, 2048 * 2048 - 256 * 256);
+        assert!(boxes.iter().all(|b| b[2] <= 512 || b[0] >= 768 || b[3] <= 512 || b[1] >= 768), "no box over the block");
+        // Clipped at the level's edge, and a rectangle over all of it is the whole level.
+        let small = texture(64, 1, 1);
+        let rec = small.record(Written::Region { sub: 0, rect: Some([0, 0, 100, 100]) });
+        small.submit(&rec);
+        assert_eq!(small.submitted_of(0, 1), vec![Owned::Whole]);
+    }
+
+    /// A copy whose host subresource is not known leaves the texture on the whole-texture
+    /// rule (nothing is told apart), however many other copies are known.
+    #[test]
+    fn a_missing_host_mapping_is_unresolved() {
+        let written = texture(256, 4, 1);
+        let rec = written.record(level(1));
+        assert!(written.told());
+        assert_eq!(written.record(Written::Unresolved), super::Recorded::default());
+        assert!(!written.told());
+        written.submit(&rec);
+        assert_eq!(written.submitted_of(1, 1), vec![Owned::Whole]);
+    }
+
+    /// Layers: whole from a level on only when every layer has it; a whole copy writes every
+    /// subresource; another plane's subresources are no upload's; past 64 subresources the
+    /// words are made as needed and every subresource is told apart.
+    #[test]
+    fn layers_planes_whole_copies_and_long_arrays() {
+        let cube = texture(64, 3, 6);
         for layer in 0..6 {
             assert_eq!(cube.whole_from.load(Relaxed), 3);
-            assert_eq!(cube.record(Some(layer * 3 + 2)), 1 << (layer * 3 + 2));
+            cube.record(level(layer * 3 + 2));
         }
         assert_eq!(cube.whole_from.load(Relaxed), 2);
-        assert_eq!(cube.record(Some(18)), 0, "the second plane's first");
-        assert_eq!(cube.record(None), low_bits(18));
+        assert_eq!(cube.record(level(18)), super::Recorded::default(), "the second plane's first");
+        let all = cube.record(Written::Whole);
         assert_eq!(cube.whole_from.load(Relaxed), 0);
-        let most = texture(8, 8);
-        assert_eq!(most.record(Some(63)), 1 << 63);
-        assert_eq!(most.record(None), u64::MAX);
-        let too_many = texture(9, 8);
-        assert_eq!(too_many.record(None), 0);
-        assert!(!too_many.told(), "more than 64 subresources: left alone whole, as before");
+        cube.submit(&all);
+        assert!(cube.submitted_of(0, 18).iter().all(|o| *o == Owned::Whole));
+        // 9 levels of 8 layers: 72 subresources.
+        let long = texture(256, 9, 8);
+        let rec = long.record(level(70));
+        assert!(long.told());
+        long.submit(&rec);
+        assert_eq!(long.submitted_of(69, 3), vec![Owned::None, Owned::Whole, Owned::None]);
+        let all = long.record(Written::Whole);
+        long.submit(&all);
+        assert!(long.submitted_of(0, 72).iter().all(|o| *o == Owned::Whole));
+    }
+
+    /// The parts no rectangle covers: disjoint, inside the level, and with the rectangles the
+    /// whole level, for overlapping, touching and out-of-bounds rectangles.
+    #[test]
+    fn uncovered_parts_and_rectangles_make_the_level() {
+        let cases: Vec<(u32, u32, Vec<[u32; 4]>)> = vec![
+            (16, 16, vec![]),
+            (16, 16, vec![[0, 0, 16, 16]]),
+            (64, 32, vec![[4, 4, 20, 12], [16, 8, 40, 28], [40, 0, 64, 4]]),
+            (64, 64, vec![[0, 0, 32, 32], [32, 32, 64, 64], [60, 0, 99, 8]]),
+        ];
+        for (w, h, rects) in cases {
+            let boxes = uncovered(w, h, &rects);
+            let mut grid = vec![0u8; (w * h) as usize];
+            for b in &boxes {
+                assert!(b[0] < b[2] && b[1] < b[3] && b[2] <= w && b[3] <= h, "{b:?}");
+                for y in b[1]..b[3] {
+                    for x in b[0]..b[2] {
+                        grid[(y * w + x) as usize] += 1;
+                    }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let covered = rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]);
+                    assert_eq!(grid[(y * w + x) as usize], u8::from(!covered), "({x},{y}) of {w}x{h} {rects:?}");
+                }
+            }
+        }
     }
 }
