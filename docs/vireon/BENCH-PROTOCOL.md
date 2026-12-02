@@ -1,5 +1,10 @@
 # Frame-time protocol: RTX 3080 10 GB, toward 16.67 ms
 
+> **Updated 2026-12-02:** the measurement, the summary's rules, the default variants and the
+> commands are now those of `REVIEW-2026-12-02.md` (sections 1, 7 and 8). The control is named
+> in `set.json`; crashed and CSV-less trials are reported and never counted; GPU frames count
+> only when every timed list completed; CPU numbers are of the route.
+
 **Starting point:** `a40d31e9512edea9952ddd78f8bf25e3c0cd813f`. The changes below are in the
 commit that adds this file; record the SHA you build (`git rev-parse HEAD`). The trials script
 writes it into each trial folder's `set.json`.
