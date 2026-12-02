@@ -387,6 +387,17 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "shadow.rs default_card_limits_mb, VICTORY_CARD_BUFFERS_MB",
     },
     Experiment {
+        id: "fast_helpers",
+        title: "Refresh helpers on the fast cores",
+        switches: &[("VICTORY_FAST_CORES", "2")],
+        risk: Risk::Low,
+        what: "The threads the submitting thread shares its copies with are kept on the fast (performance) \
+               cores, as the submitting thread already is. On Windows 10 the scheduler does not tell a hybrid \
+               Intel processor's performance and efficiency cores apart well; in the 2026-12-02 log the \
+               submitting thread waited 6.65 ms a frame for those helpers. Only where the threads run changes.",
+        source: "cores.rs VICTORY_FAST_CORES (stage 2: shadow.rs victory-wide, land.rs)",
+    },
+    Experiment {
         id: "uav_defer",
         title: "Skip GPU drains that provably wait for nothing",
         switches: &[("VICTORY_UAV_DEFER", "1")],
@@ -479,7 +490,7 @@ impl Preset {
                               of the ones known to break textures.",
             Preset::Speed => "Steady + the speed candidates the 2026-12-02 log points at: the biggest buffer copy split \
                               across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
-                              runs. None run in the game yet: compare with Steady on the same drive, and drop the one \
+                              runs, refresh helpers on the fast cores. None run in the game yet: compare with Steady on the same drive, and drop the one \
                               that breaks the picture.",
             Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + GPU-only buffer writes kept on \
                                   the card. The two biggest GPU-side candidates, and the riskiest: try after Speed \
@@ -495,7 +506,7 @@ impl Preset {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
             Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
-            Preset::Speed => &["pipeline_wait", "cache_refusals", "nested_split", "card_buffers_more", "narrow_barriers", "exact_runs"],
+            Preset::Speed => &["pipeline_wait", "cache_refusals", "nested_split", "card_buffers_more", "narrow_barriers", "exact_runs", "fast_helpers"],
             Preset::SpeedPlus => &[
                 "pipeline_wait",
                 "cache_refusals",
@@ -503,6 +514,7 @@ impl Preset {
                 "card_buffers_more",
                 "narrow_barriers",
                 "exact_runs",
+                "fast_helpers",
                 "uav_defer",
                 "gpu_resident",
                 "gpu_profile",
