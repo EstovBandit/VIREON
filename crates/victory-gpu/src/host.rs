@@ -1418,6 +1418,69 @@ fn card_clock_watch(clock: &'static CardClock) {
     }
 }
 
+/// The rendering setup in effect (VIREON, review 2026-12-03), said when it is first known and
+/// whenever it changes: what a run's numbers and pictures are of. The console profile and its
+/// picture size (the F1 menu's saved choices override the launch options: `VICTORY_MENU_S_RES`
+/// picks the DLSS mode on the Series S profile), the upscaler with the scene's and the output's
+/// sizes as the last upscale had them, the frame cap, frame generation, the ray-tracing mode
+/// and whether rays are traced against a real scene now, and the stand-ins and left-out passes
+/// that change the picture. The trials summary reads it, and checks a variant's runs had one.
+fn setup_line() {
+    static LAST: Mutex<String> = Mutex::new(String::new());
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let or = |k: &str, d: &str| var(k).unwrap_or_else(|| d.to_owned());
+    let upscaler = match crate::streamline::upscaled_lately() {
+        Some((mode, render, output, preset)) => format!(
+            "DLSS {mode} {}x{} to {}x{}{}",
+            render[0],
+            render[1],
+            output[0],
+            output[1],
+            preset.map_or(String::new(), |p| format!(" preset {p}"))
+        ),
+        None if var("VICTORY_PC_FSR").is_some() => "FSR (the host's)".to_owned(),
+        None => "the title's own (no DLSS upscale in the last 2 s)".to_owned(),
+    };
+    let cap = var("VICTORY_FRAME_INTERVAL_US").and_then(|v| v.parse::<f64>().ok()).filter(|&us| us > 0.0).map_or("none".to_owned(), |us| format!("{:.0} fps", 1e6 / us));
+    let framegen = match (var("VICTORY_FRAMEGEN"), var("VICTORY_FSR_FRAMEGEN")) {
+        (Some(_), _) | (_, Some(_)) => format!("on or ready ({}x; 0x is ready, off)", or("VICTORY_FRAMEGEN_X", "?")),
+        _ => "off".to_owned(),
+    };
+    let rt = format!(
+        "builder {}, hardware {}, traced against a real scene now {}",
+        crate::pipeline::builder_allowed(),
+        crate::hwrt::active(),
+        crate::pipeline::rays_traced()
+    );
+    let stand_ins: Vec<String> = [
+        "VICTORY_AMBIENT",
+        "VICTORY_AMBIENT_SPECULAR",
+        "VICTORY_SHADOW_LIFT",
+        "VICTORY_PROBE_NEUTRAL",
+        "VICTORY_WATER_LIGHT",
+        "VICTORY_LEAVE_OUT",
+        "VICTORY_RAYMISS_KEEP",
+        "VICTORY_RAYMISS_LEAVE_OUT",
+        "VICTORY_SAMPLER_VARIANTS",
+        "VICTORY_KEEP_GPU_WRITTEN",
+    ]
+    .iter()
+    .filter_map(|k| var(k).map(|v| format!("{k}={v}")))
+    .collect();
+    let line = format!(
+        "console {} (Series X picture {}, Series S picture {}); upscaler {upscaler}; frame cap {cap}; frame generation {framegen}; ray tracing: {rt}; stand-ins and left-out passes: {}",
+        or("VICTORY_MENU_CONSOLE", "as launched"),
+        or("VICTORY_MENU_RES", "?"),
+        or("VICTORY_MENU_S_RES", "?"),
+        if stand_ins.is_empty() { "none".to_owned() } else { stand_ins.join(" ") }
+    );
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last != line {
+        tracing::info!("effective rendering setup: {line}");
+        *last = line;
+    }
+}
+
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
 fn card_clock_line(frames: f64, ms: f64) {
@@ -7811,7 +7874,7 @@ mod lazy;
 #[cfg(test)]
 mod membench;
 pub(crate) mod gaps;
-mod critical;
+pub(crate) mod critical;
 mod menu;
 pub use menu::{settings_pad_capture, settings_pad_key};
 mod panel;
@@ -10094,10 +10157,15 @@ impl Host {
     /// work on the same queue (the compositor's present) runs after it.
     pub(crate) fn execute_unwaited(&self, list: &HostList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
         // One sender at a time, as for every other submission to this queue.
-        let _order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let order = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a closed list on our queue; the caller keeps it and what it names alive until `value`.
         unsafe {
             self.queue.ExecuteCommandLists(&[Some(list.list.cast()?)]);
+            // VIREON: its timed pairs signal no host fence of their own (the caller's fence is
+            // not the host's), and were counted unsubmitted when the list was reset. The next
+            // host submission's value comes after this list on the same queue: once the host
+            // fence has it, this list has run.
+            crate::cardmeter::submitted(list.take_meter_pairs(), *order + 1);
             // Execution has already been submitted. Returning an error here
             // would let the caller release resources without a completion
             // marker. Use the host's fatal GPU path; do not unwind teardown.
@@ -13872,6 +13940,9 @@ fn refresh_split_line(frames: f64) {
     if let Some(line) = critical::line() {
         tracing::info!("{line}");
     }
+    if let Some(line) = crate::shadow::chains_line(frames) {
+        tracing::info!("{line}");
+    }
     if let Some(line) = crate::draw::miss_line(frames) {
         tracing::info!("{line}");
     }
@@ -17226,6 +17297,9 @@ impl Meter {
             }
         });
         self.frames += 1;
+        if self.frames.is_multiple_of(120) {
+            setup_line();
+        }
         crate::cardmeter::collect();
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]

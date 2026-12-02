@@ -128,6 +128,8 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
+    /// What its refreshes and shader writes cost (VIREON, [`chains_line`]).
+    chain: Arc<ChainStats>,
     /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
     /// 0 not known yet, 1 no, 2 yes.
     wc: AtomicU8,
@@ -5245,6 +5247,116 @@ mod merge_tests {
 /// snapshot still holds) and the bytes of title memory they copy.
 static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// What one host copy's refreshes and shader writes cost (VIREON, review 2026-12-03): which
+/// buffer chain the submitting thread's memory work goes to. The 174 MB heap mixes a
+/// CPU-written constant ring with GPU-written geometry; whether it still dominates, and which
+/// copy to make GPU-resident first, is read from these: refreshes asked and those that copied
+/// bytes, the bytes, their time, the part of it while the card had nothing of ours queued
+/// (the frame's critical path, `crate::host::critical`), and the bytes shaders were declared
+/// to write. Counted since the last frame account ([`chains_line`]).
+pub(crate) struct ChainStats {
+    start: u64,
+    len: u64,
+    listed: std::sync::atomic::AtomicBool,
+    /// Refreshes, refreshes that copied bytes, bytes copied, microseconds, microseconds while
+    /// the card waited, shader writes declared, bytes declared.
+    n: [AtomicU64; 7],
+}
+
+static CHAINS: Mutex<Vec<std::sync::Weak<ChainStats>>> = Mutex::new(Vec::new());
+
+impl ChainStats {
+    fn new(start: u64, len: u64) -> ChainStats {
+        ChainStats { start, len, listed: Default::default(), n: [const { AtomicU64::new(0) }; 7] }
+    }
+
+    fn listed(self: &Arc<Self>) {
+        if !self.listed.swap(true, Ordering::Relaxed) {
+            let mut chains = CHAINS.lock().unwrap_or_else(|e| e.into_inner());
+            chains.retain(|w| w.strong_count() != 0);
+            chains.push(Arc::downgrade(self));
+        }
+    }
+
+    fn updated(self: &Arc<Self>, bytes: usize, us: u64, waiting: bool) {
+        self.listed();
+        self.n[0].fetch_add(1, Ordering::Relaxed);
+        if bytes != 0 {
+            self.n[1].fetch_add(1, Ordering::Relaxed);
+            self.n[2].fetch_add(bytes as u64, Ordering::Relaxed);
+        }
+        self.n[3].fetch_add(us, Ordering::Relaxed);
+        if waiting {
+            self.n[4].fetch_add(us, Ordering::Relaxed);
+        }
+    }
+
+    fn shaders_write(self: &Arc<Self>, bytes: u64) {
+        self.listed();
+        self.n[5].fetch_add(1, Ordering::Relaxed);
+        self.n[6].fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn take(&self) -> [u64; 7] {
+        std::array::from_fn(|i| self.n[i].swap(0, Ordering::Relaxed))
+    }
+}
+
+/// The host copies that cost most since the last frame account, per frame: by the time their
+/// refreshes took while the card waited, then by their time (the top six). `None` if none did.
+pub(crate) fn chains_line(frames: f64) -> Option<String> {
+    let chains: Vec<Arc<ChainStats>> = {
+        let mut chains = CHAINS.lock().unwrap_or_else(|e| e.into_inner());
+        chains.retain(|w| w.strong_count() != 0);
+        chains.iter().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut rows: Vec<(u64, u64, [u64; 7])> = chains.iter().map(|c| (c.start, c.len, c.take())).filter(|r| r.2.iter().any(|&n| n != 0)).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse((r.2[4], r.2[3])));
+    let per = |n: u64| n as f64 / frames;
+    let top: Vec<String> = rows
+        .iter()
+        .take(6)
+        .map(|(start, len, n)| {
+            format!(
+                "{start:#x}+{:.1} MB: {:.0} refreshes ({:.0} copied, {:.2} MB), {:.2} ms, {:.2} ms while the card waited; {:.0} shader writes ({:.1} MB declared)",
+                *len as f64 / 1048576.0,
+                per(n[0]),
+                per(n[1]),
+                per(n[2]) / 1048576.0,
+                per(n[3]) / 1000.0,
+                per(n[4]) / 1000.0,
+                per(n[5]),
+                per(n[6]) / 1048576.0,
+            )
+        })
+        .collect();
+    Some(format!("host copies by cost per frame (VIREON; the first is where the frame's memory time goes): {}", top.join("; ")))
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::{ChainStats, chains_line};
+    use std::sync::Arc;
+
+    #[test]
+    fn copies_are_ranked_by_the_time_the_card_waited_for_them() {
+        let (a, b) = (Arc::new(ChainStats::new(0x1000_0000, 174 << 20)), Arc::new(ChainStats::new(0x2000_0000, 1 << 20)));
+        a.updated(0, 3_000, false);
+        a.updated(4096, 1_000, true);
+        a.shaders_write(64 << 20);
+        b.updated(65536, 9_000, false);
+        let line = chains_line(1.0).unwrap();
+        let (ia, ib) = (line.find("0x10000000").unwrap(), line.find("0x20000000").unwrap());
+        assert!(ia < ib, "the copy the card waited for comes first: {line}");
+        assert!(line.contains("2 refreshes (1 copied, 0.00 MB), 4.00 ms, 1.00 ms while the card waited; 1 shader writes (64.0 MB declared)"), "{line}");
+        // Taken: nothing left until the next.
+        assert!(chains_line(1.0).is_none_or(|l| !l.contains("0x10000000")));
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         if self.place.is_some() {
@@ -6090,6 +6202,7 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
+            chain: Arc::new(ChainStats::new(start, len)),
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
@@ -6216,6 +6329,7 @@ impl Shadow {
     /// ([`title_memory_gpu_readonly`]) when `VICTORY_GPU_RO_SKIP` is enabled.
     pub(crate) fn shader_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64, pipeline: usize) {
         let _ = pipeline;
+        self.chain.shaders_write(len.min(self.left(address)));
         if self.place.is_some() {
             list.note_batch_write(address, len);
             return;
@@ -7102,7 +7216,10 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
+        let started = std::time::Instant::now();
+        let waiting = crate::host::critical::card_waiting();
         let n = self.update_ranges(address, len);
+        self.chain.updated(n, started.elapsed().as_micros() as u64, waiting);
         #[cfg(feature = "diagnostics")]
         crate::facewatch::looked(self.face_side(), address as u64, len as u64, self.data.cast_const());
         n

@@ -519,6 +519,9 @@ pub struct LogCounters {
     /// Mean draws or dispatches dropped per frame (no host pipeline yet, or left out).
     pub dropped_per_frame: Option<f64>,
     pub crash: Option<String>,
+    /// The last "effective rendering setup" the runtime said (VIREON): console, picture
+    /// sizes, upscaler, cap, frame generation, ray tracing and stand-ins. Of the whole log.
+    pub setup: Option<String>,
 }
 
 /// The numbers of `text` in order (digits, one dot).
@@ -536,7 +539,13 @@ pub fn log_counters_in(log: &str, window: Option<(f64, f64)>) -> LogCounters {
     let mut lines = 0.0;
     let mut vram: Option<f64> = None;
     let (mut dropped, mut frames_lines) = (0.0, 0.0);
+    let mut setup = None;
     for line in log.lines() {
+        if let Some(at) = line.find("effective rendering setup: ") {
+            // (The upscale's sizes are of the last two seconds: a menu's or a loading
+            // screen's line may come before gameplay's; the last one is kept.)
+            setup = Some(line[at + "effective rendering setup: ".len()..].trim().to_owned());
+        }
         let inside = in_window(stamp_seconds(line), window);
         if !inside && !line.contains("memory now:") {
             continue;
@@ -568,6 +577,7 @@ pub fn log_counters_in(log: &str, window: Option<(f64, f64)>) -> LogCounters {
         vram_peak_mb: vram,
         dropped_per_frame: (frames_lines > 0.0).then(|| dropped / frames_lines),
         crash: crash_of(log),
+        setup,
     }
 }
 

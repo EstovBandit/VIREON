@@ -23,8 +23,21 @@ At the end the script runs `vireon.exe --summary <folder>` (beside victory.exe),
 <folder>\summary.md: every trial, the median of each variant, and the CPU saving against the
 first variant pair by pair.
 
+What the runtime ran with is in each log's "effective rendering setup" line (console, picture
+sizes, upscaler with the scene's and output's sizes, frame cap, frame generation, ray tracing,
+stand-ins); the summary lists the setups and compares no pair whose setups differ. The F1 menu's
+saved choices override the launch options (on the Series S profile VICTORY_MENU_S_RES picks the
+DLSS mode), so the script pins them (-WriteMenu writes them; without it, it stops if they differ).
+
+-Route names the route (warm: a stretch of gameplay already streamed in; streaming: a drive or
+flight that streams the world): one set per route. -Reference makes a graphics reference set: the
+title's own upscaling (DLSS off), every stand-in off and no pass left out, one trial per variant.
+
 .EXAMPLE
-.\scripts\vireon-trials.ps1 -Game "D:\dump\game_scarlett_master.exe" -Trials 3 -WarmUp
+.\scripts\vireon-trials.ps1 -Game "D:\dump\game_scarlett_master.exe" -Trials 3 -WarmUp -WriteMenu -SeriesS -Route warm
+
+.EXAMPLE
+.\scripts\vireon-trials.ps1 -Game "D:\dump\game_scarlett_master.exe" -Trials 1 -WriteMenu -SeriesS -Reference -Route warm
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Game,
@@ -33,6 +46,13 @@ param(
     [string]$Res = "1080to1440",
     [string]$Dlss = "performance",
     [switch]$SeriesS,
+    # Series S picture (VICTORY_MENU_S_RES): 720, 626, 540 or 360; by default the DLSS mode's
+    # (quality 720, balanced 626, performance 540, ultra performance 360; DLSS off: 720).
+    [string]$SRes = "",
+    # The route: warm or streaming (named in set.json and the folder).
+    [ValidateSet("warm", "streaming")][string]$Route = "warm",
+    # A graphics reference: the title's own upscaling, stand-ins off, nothing left out.
+    [switch]$Reference,
     [string]$Out = (Join-Path $env:LOCALAPPDATA "vireon\trials"),
     # Variants by name: the switches each sets on top of the control. The first is the
     # control: the summary compares every other with it (set.json's control_variant). The
@@ -69,38 +89,65 @@ $control = @(
     "VICTORY_FRAMEGEN=0"
 )
 
+if ($Reference) { $Dlss = "off" }
+if ($SRes -eq "") {
+    $SRes = @{ "quality" = "720"; "balanced" = "626"; "performance" = "540"; "ultraperformance" = "360" }[$Dlss]
+    if (-not $SRes) { $SRes = "720" }
+}
 $home_ = if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA "victory" }
 $menuFile = Join-Path $home_ "victory-settings.txt"
 $wanted = [ordered]@{
     "VICTORY_MENU_CONSOLE" = $(if ($SeriesS) { "series-s" } else { "series-x" });
     "VICTORY_MENU_RES" = $Res;
+    "VICTORY_MENU_S_RES" = $SRes;
     "VICTORY_MENU_DLSS" = $Dlss;
     "VICTORY_MENU_FRAMEGEN" = "0";
     "VICTORY_MENU_FPS" = "1000"
 }
+if ($Reference) {
+    # Empty: the menu's OFF, which removes the switch (`victory play` drops empty menu values).
+    foreach ($k in @("VICTORY_AMBIENT", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_AIR", "VICTORY_LEAVE_OUT")) { $wanted[$k] = "" }
+    $wanted["VICTORY_SHADOW_LIFT"] = "0"
+    $wanted["VICTORY_PROBE_NEUTRAL"] = "0"
+}
+$saved = @{}
+$lines = @()
 if (Test-Path $menuFile) {
     $lines = Get-Content $menuFile
-    $saved = @{}
-    foreach ($l in $lines) { if ($l -match '^(VICTORY_MENU_[A-Z_]+)=(.*)$') { $saved[$matches[1]] = $matches[2].Trim() } }
-    $differ = @($wanted.Keys | Where-Object { $saved.ContainsKey($_) -and $saved[$_] -ne $wanted[$_] })
+    foreach ($l in $lines) { if ($l -match '^(VICTORY_[A-Z0-9_]+)=(.*)$') { $saved[$matches[1]] = $matches[2].Trim() } }
+}
+# What the menu applies to every start beside the options: ray tracing and the stand-ins.
+$applied = [ordered]@{}
+foreach ($k in @("VICTORY_BVH_BUILDER", "VICTORY_HW_RT", "VICTORY_AMBIENT", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_AIR",
+                 "VICTORY_SHADOW_LIFT", "VICTORY_PROBE_NEUTRAL", "VICTORY_WATER_LIGHT", "VICTORY_LEAVE_OUT", "VICTORY_EARLY_DEPTH")) {
+    $applied[$k] = $(if ($wanted.Contains($k)) { $wanted[$k] } elseif ($saved.ContainsKey($k)) { $saved[$k] } else { "(default)" })
+}
+if ($lines.Count -gt 0 -or $Reference) {
+    # A menu choice differs if saved otherwise; a switch the reference turns off must be in
+    # the file (empty: the menu's OFF), as without it `victory play`'s default applies.
+    $differ = @($wanted.Keys | Where-Object {
+        if ($_ -like "VICTORY_MENU_*") { $saved.ContainsKey($_) -and $saved[$_] -ne $wanted[$_] }
+        else { -not $saved.ContainsKey($_) -or $saved[$_] -ne $wanted[$_] }
+    })
     if ($differ.Count -gt 0) {
         if (-not $WriteMenu) {
             throw "the F1 menu saved other choices ($($differ -join ', ')) that override the options: rerun with -WriteMenu, or change them in F1"
         }
-        $kept = @($lines | Where-Object { -not ($_ -match '^(VICTORY_MENU_[A-Z_]+)=' -and $wanted.Contains($matches[1])) })
+        $kept = @($lines | Where-Object { -not ($_ -match '^(VICTORY_[A-Z0-9_]+)=' -and $wanted.Contains($matches[1])) })
         $kept += @($wanted.Keys | ForEach-Object { "$_=$($wanted[$_])" })
-        Copy-Item $menuFile "$menuFile.before-trials" -Force
+        if (Test-Path $menuFile) { Copy-Item $menuFile "$menuFile.before-trials" -Force }
         Set-Content -Path $menuFile -Value $kept
         Write-Host "F1 menu choices set for the trials (the old file is $menuFile.before-trials)"
     }
 }
 
-$set = Join-Path $Out (Get-Date -Format "yyyyMMdd-HHmmss")
+$set = Join-Path $Out ((Get-Date -Format "yyyyMMdd-HHmmss") + "-$Route" + $(if ($Reference) { "-reference" } else { "" }))
 New-Item -ItemType Directory -Force -Path $set | Out-Null
 $head = (& git -C (Join-Path $PSScriptRoot "..") rev-parse HEAD 2>$null)
 # `control_variant` and `order` are what the summary reads: which variant is the control,
 # whatever the names sort as.
-@{ commit = $head; game_dir = (Split-Path $Game); res = $Res; dlss = $Dlss; series_s = [bool]$SeriesS;
+@{ commit = $head; game_dir = (Split-Path $Game); res = $Res; s_res = $SRes; dlss = $Dlss; series_s = [bool]$SeriesS;
+   route = $Route; reference = [bool]$Reference; menu_applied = $applied;
    variants = $Variants; control = $control; trials = $Trials; control_variant = $names[0]; order = $names } |
    ConvertTo-Json -Depth 4 | Set-Content (Join-Path $set "set.json")
 

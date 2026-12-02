@@ -181,6 +181,22 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
             }
         }
     }
+    // The setups the runtime said, each once, and the trials of each (VIREON).
+    let mut setups: Vec<(&str, Vec<&str>)> = Vec::new();
+    for t in trials {
+        let s = t.counters.setup.as_deref().unwrap_or("not said (an older runtime, or no gameplay)");
+        match setups.iter_mut().find(|(k, _)| *k == s) {
+            Some((_, tags)) => tags.push(&t.tag),
+            None => setups.push((s, vec![&t.tag])),
+        }
+    }
+    let _ = writeln!(md, "\n## Setups\n");
+    if setups.len() > 1 {
+        let _ = writeln!(md, "**The trials ran with {} setups**: pairs of different setups are not compared.\n", setups.len());
+    }
+    for (k, (s, tags)) in setups.iter().enumerate() {
+        let _ = writeln!(md, "{}. {s} — {}", k + 1, tags.join(", "));
+    }
     // Per variant: medians over its counted trials.
     let mut by: BTreeMap<String, Vec<&Trial>> = BTreeMap::new();
     let mut order: Vec<String> = manifest.order.clone();
@@ -236,6 +252,14 @@ pub fn render(trials: &[Trial], entry: f64, header: &str, manifest: &Manifest) -
         let mut skipped = Vec::new();
         for c in &by[&control] {
             let Some(v) = by[name].iter().find(|t| number(t) == number(c)) else { continue };
+            // (VIREON) A pair is of one setup: runs the runtime says were set up otherwise
+            // (another picture size, upscaler, ray tracing or stand-in) are not compared.
+            if let (Some(a), Some(b)) = (&c.counters.setup, &v.counters.setup)
+                && a != b
+            {
+                skipped.push(format!("{}/{} (setups differ)", c.tag, v.tag));
+                continue;
+            }
             match (&c.stats, &v.stats, &c.excluded, &v.excluded) {
                 (Some(a), Some(b), None, None) => {
                     if let (Some(pa), Some(pb)) = (a.preparing_ms.filter(|_| a.cpu_in_route), b.preparing_ms.filter(|_| b.cpu_in_route)) {
@@ -380,6 +404,38 @@ mod tests {
         assert!(md.contains("Pairs not counted: zeta-1/exact-1, zeta-2/exact-2."), "{md}");
         assert!(md.contains("1 crashed trial(s): rejected."), "{md}");
         assert!(md.contains("| exact | 3 | 1 | 1 |"), "{md}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// (VIREON) A pair whose runs the runtime says were set up otherwise is not compared, and
+    /// the setups are listed; the memory on the critical path and the share of frames within
+    /// 16.67 ms come from the frame CSV's seventh column and its frame times.
+    #[test]
+    fn pairs_of_different_setups_are_not_compared_and_memory_is_reported() {
+        let dir = dir("setups");
+        set(&dir, Some("zeta"));
+        let setup = |s: &str| format!("2026-12-01T10:00:00.500000Z  INFO victory_gpu::host: effective rendering setup: {s}\n");
+        let with_mem = |ms: f64, n: usize, mem: f64| {
+            let mut c = String::from("frame,elapsed_ms,frame_ms,draws,title_frame,unix_ms,mem_crit_ms\n");
+            let mut t = 0.0;
+            for i in 0..n {
+                t += ms;
+                c.push_str(&format!("{},{t:.3},{ms:.3},4000,{},{:.0},{mem:.3}\n", i + 1, i + 1, T0 + t));
+            }
+            c
+        };
+        for t in 1..=3 {
+            std::fs::write(dir.join(format!("zeta-{t}.csv")), with_mem(16.0, 3000, 2.5)).unwrap();
+            std::fs::write(dir.join(format!("zeta-{t}.log")), setup("console series-s (Series S picture 540)") + &log(28.0, 99)).unwrap();
+            std::fs::write(dir.join(format!("exact-{t}.csv")), with_mem(15.0, 3000, 0.5)).unwrap();
+            let other = if t == 2 { "console series-s (Series S picture 720)" } else { "console series-s (Series S picture 540)" };
+            std::fs::write(dir.join(format!("exact-{t}.log")), setup(other) + &log(21.5, 84)).unwrap();
+        }
+        let md = std::fs::read_to_string(run(&dir, 10.0).unwrap()).unwrap();
+        assert!(md.contains("**The trials ran with 2 setups**"), "{md}");
+        assert!(md.contains("Pairs not counted: zeta-2/exact-2 (setups differ)."), "{md}");
+        assert!(md.contains("| 100 % |"), "within 16.67 ms: {md}");
+        assert!(md.contains("| 2.50 / 2.50 |") && md.contains("| 0.50 / 0.50 |"), "memory on the critical path: {md}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

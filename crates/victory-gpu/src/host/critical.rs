@@ -153,10 +153,22 @@ pub(crate) fn window_line(frames: &[u32], by_phase: &[u64; PHASES.len()]) -> Opt
 
 static CLOCK: Mutex<Clock> = Mutex::new(Clock::new());
 
+/// Whether the card has nothing of ours queued and the submitting thread works: what is done
+/// now is on the frame's critical path (read without the lock, by the refreshes).
+static WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the card waits for the submitting thread now ([`WAITING`]).
+pub(crate) fn card_waiting() -> bool {
+    WAITING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Tells the clock `event` now.
 pub(crate) fn event(event: Event) -> Option<u64> {
     let now = super::now_us();
-    CLOCK.lock().unwrap_or_else(|e| e.into_inner()).event(now, event)
+    let mut clock = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let out = clock.event(now, event);
+    WAITING.store(clock.empty && clock.working, std::sync::atomic::Ordering::Relaxed);
+    out
 }
 
 /// The submitting thread enters the phase named `name`.
