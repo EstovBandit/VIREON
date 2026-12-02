@@ -10604,10 +10604,8 @@ impl Host {
         // below; it is waited for where it was made before.
         let asked_first = (late && crate::watch::first() && !upcheck::on()).then(|| {
             batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
-            ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
-            let first_ranges = ranges.clone();
+            batch.asking_ranges();
+            let first_ranges = batch.ranges.clone();
             SPLIT[8].fetch_add(ahead.so_far(), Ordering::Relaxed);
             let first = crate::watch::ask_first(first_ranges);
             ahead.part(0);
@@ -10750,9 +10748,7 @@ impl Host {
         if crate::watch::once() {
             if asked_first.is_none() || own.is_some() {
                 batch.copy_spans(runs);
-                let Batch { spans, ranges, .. } = &mut batch;
-                ranges.clear();
-                ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+                batch.asking_ranges();
             }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             next("submit: asking the write watch");
@@ -13795,6 +13791,9 @@ fn refresh_split_line(frames: f64) {
     let v: [u64; 9] = std::array::from_fn(|i| REFRESH_SPLIT[i].swap(0, Ordering::Relaxed));
     let u = crate::shadow::take_update_split();
     let c: [u64; 3] = std::array::from_fn(|i| CARD_PHASE[i].swap(0, Ordering::Relaxed));
+    if let Some(line) = crate::watch::asking_line(frames) {
+        tracing::info!("{line}");
+    }
     if v.iter().all(|&n| n == 0) {
         return;
     }
@@ -14112,6 +14111,32 @@ struct Batch {
 /// refresh whole. Bytes in a gap that no list asked for are no longer brought
 /// up to date as a side effect: `VICTORY_UPCOPY_CHECK=1` in a separate run
 /// says whether anything read them anyway. The gap in bytes, if on.
+/// With [`exact_runs`]: whether the submission's write-watch asking and its
+/// look under flights take the exact runs too (VIREON; on, `VICTORY_EXACT_ASK=0`:
+/// by each copy's span, as the first version of exact runs did).
+fn exact_ask() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_ASK").is_none_or(|v| v != "0"))
+}
+
+/// The asking's ranges of `spans` (copy, from, to) and their exact `runs`
+/// (one list per span, same order): the runs if `exact`, else the spans;
+/// only copies asked ahead ([`crate::shadow::Shadow::asked_ahead`]).
+fn asking_ranges_of<T>(
+    spans: &[(T, usize, usize)],
+    asked_ahead: impl Fn(&T) -> bool,
+    runs: &[Vec<(usize, usize)>],
+    exact: bool,
+    out: &mut Vec<(usize, usize)>,
+) {
+    for (i, s) in spans.iter().enumerate().filter(|(_, s)| asked_ahead(&s.0)) {
+        match runs.get(i).filter(|_| exact) {
+            Some(runs) => out.extend_from_slice(runs),
+            None => out.push((s.1, s.2)),
+        }
+    }
+}
+
 fn exact_runs() -> Option<usize> {
     static GAP: OnceLock<Option<usize>> = OnceLock::new();
     *GAP.get_or_init(|| {
@@ -14517,6 +14542,28 @@ mod written_spans_tests {
         assert_eq!(wide.iter().filter(|r| r.0 == 1).count(), 1);
     }
 
+    /// VIREON: the submission's asking takes the exact runs when they are on, the spans
+    /// otherwise, and leaves out copies not asked ahead either way. Two tiny reads at the
+    /// ends of a 64 MiB copy: two ranges of 16 bytes, not 64 MiB.
+    #[test]
+    fn the_asking_takes_the_exact_runs() {
+        let spans = [(1u32, 0usize, 64 << 20), (2, 100, 200), (3, 0, 4096)];
+        let runs = vec![vec![(0, 16), ((64 << 20) - 16, 64 << 20)], vec![(100, 200)], vec![(0, 4096)]];
+        let asked = |c: &u32| *c != 3;
+        let mut out = Vec::new();
+        super::asking_ranges_of(&spans, asked, &runs, true, &mut out);
+        assert_eq!(out, vec![(0, 16), ((64 << 20) - 16, 64 << 20), (100, 200)]);
+        let requested: usize = out.iter().map(|r| r.1 - r.0).sum();
+        assert_eq!(requested, 132);
+        out.clear();
+        super::asking_ranges_of(&spans, asked, &runs, false, &mut out);
+        assert_eq!(out, vec![(0, 64 << 20), (100, 200)]);
+        // Runs missing for a span (exact runs off when the spans were made): its span.
+        out.clear();
+        super::asking_ranges_of(&spans, asked, &[], true, &mut out);
+        assert_eq!(out, vec![(0, 64 << 20), (100, 200)]);
+    }
+
     #[test]
     fn everything_is_refreshed_in_front_but_what_a_part_gave_its_shaders() {
         use Touch::{Nothing, Part, Refresh, Title, Write};
@@ -14737,11 +14784,33 @@ impl Batch {
         }
     }
 
+    /// The submission's one asking's ranges, into [`Batch::ranges`], from
+    /// [`Batch::copy_spans`] (VIREON): with exact runs ([`exact_runs`], and
+    /// `VICTORY_EXACT_ASK` not 0) each copy's runs, else each copy's span as
+    /// before. The early asking (`VICTORY_ASK_FIRST`) and the ordinary one take
+    /// the same ranges from here; a refresh the asking does not hold asks on
+    /// its own (counted, `crate::watch::asking_line`), so a narrower asking
+    /// costs calls, never a missed write.
+    fn asking_ranges(&mut self) {
+        self.ranges.clear();
+        asking_ranges_of(&self.spans, |c| c.asked_ahead(), &self.span_runs, exact_runs().is_some() && exact_ask(), &mut self.ranges);
+    }
+
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
-    /// order they first come, with the span of all their refreshes.
+    /// order they first come, with the span of all their refreshes, or with
+    /// exact runs their runs (VIREON). Narrowing is equivalent: what is
+    /// looked at is title bytes written under flights' writes in what this
+    /// submission refreshes, and a gap's bytes are not refreshed by it (the
+    /// next submission that reads them looks there). A run that cannot be
+    /// merged beside the writes is stale as a span was, and is settled.
     fn stale_under_flights(&self) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
-        stale_of(self.spans.iter().filter(|s| s.0.writes_pending()).cloned().collect())
+        let exact = exact_runs().is_some() && exact_ask() && self.span_runs.len() == self.spans.len();
+        let pending = self.spans.iter().enumerate().filter(|(_, s)| s.0.writes_pending());
+        if !exact {
+            return stale_of(pending.map(|(_, s)| s.clone()).collect());
+        }
+        stale_of(pending.flat_map(|(i, s)| self.span_runs[i].iter().map(move |&(a, b)| (s.0.clone(), a, b))).collect())
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {

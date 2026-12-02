@@ -823,6 +823,7 @@ fn refusals<T>(f: impl FnOnce(&mut std::collections::HashSet<(usize, usize)>) ->
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    ASK_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if keep_refusals() && refusals(|r| r.contains(&(first, last))) {
         return None;
     }
@@ -891,6 +892,70 @@ const AHEAD_GAP: usize = (8 << 20) / PAGE;
 
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// The pages between two asked pieces up to which they are asked as one
+/// (`VICTORY_ASK_GAP_KB`; unset: [`AHEAD_GAP`], 8 MiB). The kernel resets the
+/// written pages of everything one call covers, gap included: a large dirty
+/// gap between two small reads is paid for in the reset. Smaller, the gap is
+/// left alone at the cost of a call (30-70 us) per run. VIREON: to weigh the
+/// two with the counters ([`asking_line`]).
+fn ask_gap() -> usize {
+    static GAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *GAP.get_or_init(|| {
+        std::env::var("VICTORY_ASK_GAP_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(AHEAD_GAP, |kb| (kb << 10) / PAGE)
+    })
+}
+
+/// `pieces` (page ranges, sorted and deduplicated here) as asking runs: those
+/// at most `gap` pages apart and together at most `max` pages are one run.
+/// Each run is `(first piece, past its last, first page, past the last page)`.
+fn asking_runs(pieces: &mut Vec<(usize, usize)>, gap: usize, max: usize) -> Vec<(usize, usize, usize, usize)> {
+    pieces.sort_unstable();
+    pieces.dedup();
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len() && pieces[k].0 <= last + gap && last.max(pieces[k].1) - first <= max {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k, first, last));
+        i = k;
+    }
+    runs
+}
+
+/// The submissions' write-watch asking since the last frame line (VIREON):
+/// bytes the submissions asked about, pages the kernel was asked about
+/// (gaps between asked pieces included), kernel calls, nanoseconds of the
+/// whole asking; reads the asking did not hold, which asked the kernel
+/// themselves (conservative fallbacks), and their nanoseconds; askings.
+static ASK_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
+/// The asking's numbers per frame, for the frame line (VIREON).
+pub(crate) fn asking_line(frames: f64) -> Option<String> {
+    let v: [u64; 7] = std::array::from_fn(|i| ASK_STATS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
+    if v.iter().all(|&n| n == 0) {
+        return None;
+    }
+    let per = |n: u64| n as f64 / frames;
+    Some(format!(
+        "write-watch asking per frame (VIREON; VICTORY_ASK_GAP_KB={}): {:.0} askings for {:.1} MB asked about, {:.1} MB of \
+         pages queried, {:.2} ms; {:.0} kernel calls in all (askings and fallbacks); reads the asking did not hold, asked on \
+         their own (fallbacks): {:.0}, {:.2} ms",
+        (ask_gap() * PAGE) >> 10,
+        per(v[6]),
+        per(v[0]) / 1048576.0,
+        per(v[1] * PAGE as u64) / 1048576.0,
+        per(v[3]) / 1e6,
+        per(v[2]),
+        per(v[4]),
+        per(v[5]) / 1e6
+    ))
+}
 
 /// [`AHEAD_GAP`], or `VICTORY_AHEAD_GAP_KB` to try another: an asking also resets the pages the title wrote
 /// between its ranges (at 512, "asking the write watch" 2.0 ms against 2.3 on a 9950X3D, the frame rate the same).
@@ -1172,29 +1237,17 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
     if pieces.is_empty() {
         return;
     }
-    pieces.sort_unstable();
-    pieces.dedup();
-    let mut runs = Vec::new();
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        runs.push((i, k, first, last));
-        i = k;
-    }
+    let began = std::time::Instant::now();
+    ASK_STATS[0].fetch_add(ranges.iter().map(|r| r.1.saturating_sub(r.0) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
+    let runs = asking_runs(&mut pieces, ask_gap(), AHEAD_MAX);
     let _held = Askings::hold_or_all(merged(runs.iter().map(|&(.., first, last)| (first, last)).collect()));
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     for &(i, k, ..) in &runs {
         ask_run_all(&pieces[i..k], &mut asked, &mut written);
     }
+    ASK_STATS[1].fetch_add(asked.iter().map(|&(a, b)| (b - a) as u64).sum(), std::sync::atomic::Ordering::Relaxed);
+    ASK_STATS[3].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    ASK_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let ahead = merged(asked);
     note_hot(&written);
     let mut j = journal_mut();
@@ -1619,7 +1672,12 @@ fn writes_with<T>(
     // (View memory read-only by our hand, or known view/placeholder memory:
     // the kernel `GetWriteWatch` would refuse.)
     let refused = guarded && not_write_watched(first, last);
-    let pages = match if refused { None } else { kernel_written(first, last) } {
+    // Not held by the submission's asking: this read asks on its own (VIREON: counted).
+    let fallback = std::time::Instant::now();
+    let answer = if refused { None } else { kernel_written(first, last) };
+    ASK_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    ASK_STATS[5].fetch_add(fallback.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    let pages = match answer {
         Some(pages) => pages,
         None => {
             guards_asked = true;
@@ -7473,5 +7531,50 @@ mod blocks_all_tests {
         }
         assert!(Blocks::new().all(5, 5));
         assert!(!Blocks::new().all(5, 6));
+    }
+}
+
+/// VIREON: the asking's runs.
+#[cfg(test)]
+mod asking_runs_tests {
+    use super::{AHEAD_MAX, asking_runs};
+
+    /// Two tiny reads with a large dirty gap between them (a 64 MiB heap read at both ends):
+    /// asked by their envelope the kernel resets every page of the gap; asked as exact runs,
+    /// past the merge gap, two runs of a page each. Within the merge gap they are one run,
+    /// as before (one call instead of two).
+    #[test]
+    fn two_tiny_reads_across_a_large_gap() {
+        const PAGE: usize = 4096;
+        let heap = 0x4000_0000 / PAGE;
+        let end = heap + (64 << 20) / PAGE;
+        let gap = (8 << 20) / PAGE;
+        // The envelope of both reads.
+        let mut envelope = vec![(heap, end)];
+        let runs = asking_runs(&mut envelope, gap, AHEAD_MAX);
+        assert_eq!(runs, vec![(0, 1, heap, end)]);
+        // The exact runs: two pages, 64 MiB apart.
+        let mut exact = vec![(end - 1, end), (heap, heap + 1)];
+        let runs = asking_runs(&mut exact, gap, AHEAD_MAX);
+        let queried: usize = runs.iter().map(|r| r.3 - r.2).sum();
+        assert_eq!((runs.len(), queried), (2, 2));
+        // Within the merge gap: one call over both and what lies between.
+        let mut near = vec![(heap, heap + 1), (heap + 100, heap + 101)];
+        let runs = asking_runs(&mut near, gap, AHEAD_MAX);
+        assert_eq!(runs, vec![(0, 2, heap, heap + 101)]);
+        // A smaller merge gap (VICTORY_ASK_GAP_KB=64): two calls, two pages.
+        let mut near = vec![(heap + 100, heap + 101), (heap, heap + 1)];
+        let runs = asking_runs(&mut near, 16, AHEAD_MAX);
+        assert_eq!(runs.len(), 2);
+    }
+
+    /// No run is longer than `max` pages, however close its pieces.
+    #[test]
+    fn a_run_stops_at_the_most_one_asking_covers() {
+        let mut pieces: Vec<(usize, usize)> = (0..10).map(|i| (i * 10, i * 10 + 5)).collect();
+        let runs = asking_runs(&mut pieces, 100, 30);
+        assert!(runs.iter().all(|r| r.3 - r.2 <= 30));
+        assert_eq!(runs.first().map(|r| r.2), Some(0));
+        assert_eq!(runs.last().map(|r| r.3), Some(95));
     }
 }
