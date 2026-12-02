@@ -423,16 +423,22 @@ pub enum Preset {
     Shipped,
     Steady,
     Nexus,
+    /// VIREON: the speed candidates from the 2026-12-02 gameplay log, untested in the game.
+    Speed,
+    /// VIREON: the shipped settings with the GPU profile, for one measuring run.
+    Profile,
     Custom,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 4] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Custom];
+    pub const ALL: [Preset; 6] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Speed, Preset::Profile, Preset::Custom];
     pub fn label(self) -> &'static str {
         match self {
             Preset::Shipped => "Shipped",
             Preset::Steady => "Steady",
             Preset::Nexus => "NEXUS",
+            Preset::Speed => "Speed (untested)",
+            Preset::Profile => "GPU profile",
             Preset::Custom => "Custom",
         }
     }
@@ -443,6 +449,12 @@ impl Preset {
             Preset::Nexus => "Steady + copy back only what changed + narrow value waits + settle without the \
                               lock + staging freed sooner. Every fix aimed at the submitting thread; none \
                               of the ones known to break textures.",
+            Preset::Speed => "Steady + the speed candidates the 2026-12-02 log points at: the biggest buffer copy split \
+                              across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
+                              runs. None run in the game yet: compare with Steady on the same drive, and drop the one \
+                              that breaks the picture.",
+            Preset::Profile => "Shipped + the GPU profile: which passes take the card's time, and how many full GPU \
+                                drains the game's barriers cost. For one measuring run; send the log.",
             Preset::Custom => "Pick experiments one by one below.",
         }
     }
@@ -452,6 +464,8 @@ impl Preset {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
             Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
+            Preset::Speed => &["pipeline_wait", "cache_refusals", "nested_split", "card_buffers_more", "narrow_barriers", "exact_runs"],
+            Preset::Profile => &["gpu_profile"],
         }
     }
 }
