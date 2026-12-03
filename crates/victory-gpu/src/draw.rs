@@ -5350,8 +5350,11 @@ impl State {
             self.host_roots[1] = 0;
             more = true;
         }
-        more |= list.twins_written();
-        self.finish_depth_writes(list);
+        // (Asked once, by `finish_depth_writes`: `twins_written` takes the twins' writes and
+        // records their copies, and a second asking finds none and leaves the list's bindings,
+        // which those copies changed, unreplayed: the next draw or dispatch ran with the copies'
+        // pipeline and the card hung, 2026-12-03.)
+        more |= self.finish_depth_writes(list);
         if let Some(touched) = touched {
             self.defer.after_dispatch(touched, more);
         }
@@ -6949,10 +6952,14 @@ impl State {
 }
 
 impl State {
-    fn finish_depth_writes(&mut self, list: &HostList) {
-        if list.twins_written() {
+    /// The twins' writes taken and copied ([`HostList::twins_written`], which must be asked once
+    /// a draw or dispatch): whether the copies changed the list's bindings, replayed here.
+    fn finish_depth_writes(&mut self, list: &HostList) -> bool {
+        let changed = list.twins_written();
+        if changed {
             self.replay(list);
         }
+        changed
     }
 
     /// Shaders that can write buffers were recorded: arguments may be others

@@ -489,14 +489,14 @@ impl Preset {
             Preset::Nexus => "Steady + copy back only what changed + narrow value waits + settle without the \
                               lock + staging freed sooner. Every fix aimed at the submitting thread; none \
                               of the ones known to break textures.",
-            Preset::Speed => "Steady + the speed candidates the 2026-12-02 log points at: the biggest buffer copy split \
+            Preset::Speed => "Recommended + the speed candidates the 2026-12-02 log points at: the biggest buffer copy split \
                               across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
-                              runs, refresh helpers on the fast cores. None run in the game yet: compare with Steady on the same drive, and drop the one \
+                              runs, refresh helpers on the fast cores. None run in the game yet: compare with Recommended on the same drive, and drop the one \
                               that breaks the picture.",
             Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + GPU-only buffer writes kept on \
                                   the card. The two biggest GPU-side candidates, and the riskiest: try after Speed \
                                   holds, and drop one at a time if the picture breaks.",
-            Preset::Profile => "Shipped + the GPU profile: which passes take the card's time, and how many full GPU \
+            Preset::Profile => "Recommended + the GPU profile: which passes take the card's time, and how many full GPU \
                                 drains the game's barriers cost. For one measuring run; send the log.",
             Preset::Custom => "Pick experiments one by one below.",
         }
@@ -507,10 +507,26 @@ impl Preset {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
             Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
-            Preset::Speed => &["pipeline_wait", "cache_refusals", "nested_split", "card_buffers_more", "narrow_barriers", "exact_runs", "fast_helpers"],
-            Preset::SpeedPlus => &[
+            // (Speed, Speed+ and the profile build on the Recommended set, `BOOST`: on 2026-12-03
+            // they replaced it, and their runs lost the narrow value waits and the hang exit.)
+            Preset::Speed => &[
+                "value_wait_narrow",
                 "pipeline_wait",
                 "cache_refusals",
+                "chroma_scrub",
+                "hang_exit",
+                "nested_split",
+                "card_buffers_more",
+                "narrow_barriers",
+                "exact_runs",
+                "fast_helpers",
+            ],
+            Preset::SpeedPlus => &[
+                "value_wait_narrow",
+                "pipeline_wait",
+                "cache_refusals",
+                "chroma_scrub",
+                "hang_exit",
                 "nested_split",
                 "card_buffers_more",
                 "narrow_barriers",
@@ -520,7 +536,7 @@ impl Preset {
                 "gpu_resident",
                 "gpu_profile",
             ],
-            Preset::Profile => &["gpu_profile"],
+            Preset::Profile => &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub", "hang_exit", "gpu_profile"],
         }
     }
 }
@@ -641,6 +657,12 @@ impl Settings {
             out.retain(|(n, _)| n != k);
             out.push((k.to_owned(), v.to_owned()));
         };
+        // The runtime raises its process above normal unless told not to; the launcher's
+        // Normal (its Recommended choice: a process above normal on every core froze the PC
+        // while Windows took a hung card back) reached it as nothing until 2026-12-03.
+        if self.priority == Priority::Normal {
+            put("VICTORY_PROCESS_PRIORITY", "normal");
+        }
         for e in self.experiments_on() {
             for (k, v) in e.switches {
                 put(k, v);
@@ -908,7 +930,11 @@ mod tests {
         };
         assert_eq!(
             s.switches(),
-            vec![("VICTORY_CACHE_REFUSALS".to_owned(), "1".to_owned()), ("VICTORY_PIPELINE_WAIT_MS".to_owned(), "33".to_owned())]
+            vec![
+                ("VICTORY_PROCESS_PRIORITY".to_owned(), "normal".to_owned()),
+                ("VICTORY_CACHE_REFUSALS".to_owned(), "1".to_owned()),
+                ("VICTORY_PIPELINE_WAIT_MS".to_owned(), "33".to_owned())
+            ]
         );
         assert_eq!(s.bad_extra_lines(), vec!["not a switch".to_owned(), "victory_lower=1".to_owned()]);
     }
@@ -1000,6 +1026,26 @@ mod tests {
         let third = bisect_next(&second);
         assert_eq!(third.len(), 2);
         assert!(third.iter().all(|id| EXPERIMENTS.iter().any(|e| e.id == *id && e.risk == Risk::Low)));
+    }
+
+    /// Speed, Speed+ and the profile add to the Recommended set; they do not take it away
+    /// (2026-12-03: their runs lost the narrow value waits and the hang exit).
+    #[test]
+    fn the_speed_presets_keep_the_recommended_set() {
+        for p in [Preset::Speed, Preset::SpeedPlus, Preset::Profile] {
+            for id in BOOST {
+                assert!(p.experiments().contains(id), "{p:?} lacks {id}");
+            }
+        }
+    }
+
+    /// The launcher's Normal priority reaches the runtime, which otherwise raises itself.
+    #[test]
+    fn normal_priority_reaches_the_runtime() {
+        let normal = Settings { priority: Priority::Normal, ..Settings::default() };
+        assert!(normal.switches().iter().any(|(k, v)| k == "VICTORY_PROCESS_PRIORITY" && v == "normal"));
+        let above = Settings { priority: Priority::AboveNormal, ..Settings::default() };
+        assert!(!above.switches().iter().any(|(k, _)| k == "VICTORY_PROCESS_PRIORITY"));
     }
 
     #[test]
