@@ -8071,7 +8071,7 @@ mod tests {
         // twin into the stencil plane.
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
-        list.twins_written();
+        list.take_twin_writes();
         list.close();
         host.execute(&[&list]);
 
@@ -8316,7 +8316,7 @@ mod tests {
         // depth plane's twin into the plane.
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
-        list.twins_written();
+        list.take_twin_writes();
         list.close();
         host.execute(&[&list]);
 

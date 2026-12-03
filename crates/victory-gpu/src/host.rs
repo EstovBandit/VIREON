@@ -2427,7 +2427,7 @@ pub(crate) struct HostList {
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
-    /// Set once `twins` is non-empty so `twins_written` skips locking on
+    /// Set once `twins` is non-empty so `take_twin_writes` skips locking on
     /// lists with no depth twins.
     has_twins: std::sync::atomic::AtomicBool,
     /// The list that runs those transitions just before this one: taken
@@ -12240,7 +12240,7 @@ impl HostList {
         match (write, colour) {
             // Shaders write the twin when the draw or dispatch runs: what
             // the same one reads of the depth texture is prepared before
-            // (`twins_written`).
+            // (`take_twin_writes`).
             (true, true) => u.writing = true,
             (true, false) => u.behind[1] = Some(true),
             (false, _) => {}
@@ -12381,7 +12381,12 @@ impl HostList {
 
     /// Publish depth-plane changes before a later command in this list reads them.
     /// Returns true when the depth pass changed the list's bindings.
-    pub(crate) fn twins_written(&self) -> bool {
+    ///
+    /// It takes the writes: the twins written are marked done and their copies recorded, so
+    /// a second call finds none. Ask once a draw or dispatch, and replay the bindings when it
+    /// says so (`draw::State::finish_depth_writes`): asked twice, the bindings went unreplayed
+    /// and the card hung (2026-12-03).
+    pub(crate) fn take_twin_writes(&self) -> bool {
         if !self.has_twins.load(Ordering::Relaxed) {
             return false;
         }

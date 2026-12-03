@@ -5350,7 +5350,7 @@ impl State {
             self.host_roots[1] = 0;
             more = true;
         }
-        // (Asked once, by `finish_depth_writes`: `twins_written` takes the twins' writes and
+        // (Asked once, by `finish_depth_writes`: `take_twin_writes` takes the twins' writes and
         // records their copies, and a second asking finds none and leaves the list's bindings,
         // which those copies changed, unreplayed: the next draw or dispatch ran with the copies'
         // pipeline and the card hung, 2026-12-03.)
@@ -6952,10 +6952,10 @@ impl State {
 }
 
 impl State {
-    /// The twins' writes taken and copied ([`HostList::twins_written`], which must be asked once
+    /// The twins' writes taken and copied ([`HostList::take_twin_writes`], which must be asked once
     /// a draw or dispatch): whether the copies changed the list's bindings, replayed here.
     fn finish_depth_writes(&mut self, list: &HostList) -> bool {
-        let changed = list.twins_written();
+        let changed = list.take_twin_writes();
         if changed {
             self.replay(list);
         }
