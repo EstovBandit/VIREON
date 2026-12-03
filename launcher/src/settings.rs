@@ -774,6 +774,23 @@ pub fn experiments_in(switches: &[String]) -> Vec<&'static Experiment> {
         .collect()
 }
 
+/// The experiments, beyond the Recommended set ([`BOOST`]), that every one of `crashed` (the
+/// switch lists of runs that crashed one after another) had on. None, with two runs or more that
+/// had any, says an experiment is not the likely cause: on 2026-12-03 the GPU profile, Speed and
+/// Speed+ all crashed at the same place, with nothing in common, from a bug of the build.
+pub fn shared_beyond_recommended(crashed: &[&[String]]) -> Vec<&'static str> {
+    let mut shared: Option<Vec<&'static str>> = None;
+    for switches in crashed {
+        let ids: Vec<&'static str> =
+            experiments_in(switches).iter().map(|e| e.id).filter(|id| !BOOST.contains(id)).collect();
+        shared = Some(match shared {
+            None => ids,
+            Some(s) => s.into_iter().filter(|id| ids.contains(id)).collect(),
+        });
+    }
+    shared.unwrap_or_default()
+}
+
 /// After a crash with `crashed` on: the next set to try. First every high-risk one goes; then,
 /// with none left, the later half of the rest (they are listed least risky first).
 pub fn bisect_next(crashed: &[&'static Experiment]) -> Vec<&'static str> {
@@ -1047,6 +1064,21 @@ mod tests {
         assert!(normal.switches().iter().any(|(k, v)| k == "VICTORY_PROCESS_PRIORITY" && v == "normal"));
         let above = Settings { priority: Priority::AboveNormal, ..Settings::default() };
         assert!(!above.switches().iter().any(|(k, _)| k == "VICTORY_PROCESS_PRIORITY"));
+    }
+
+    #[test]
+    fn crashes_with_nothing_in_common_point_away_from_the_experiments() {
+        let switches = |p: Preset| -> Vec<String> {
+            let s = Settings { preset: p, ..Settings::default() };
+            s.switches().into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+        };
+        let (profile, speed, plus) = (switches(Preset::Profile), switches(Preset::Speed), switches(Preset::SpeedPlus));
+        // The three crashes of 2026-12-03: the profile and Speed share nothing beyond Recommended.
+        assert!(shared_beyond_recommended(&[&profile, &speed, &plus]).is_empty());
+        // Speed and Speed+ share Speed's own entries: those stay suspects.
+        let both = shared_beyond_recommended(&[&speed, &plus]);
+        assert!(both.contains(&"narrow_barriers") && !both.contains(&"uav_defer"), "{both:?}");
+        assert!(shared_beyond_recommended(&[]).is_empty());
     }
 
     #[test]

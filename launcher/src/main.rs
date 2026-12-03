@@ -336,7 +336,15 @@ impl App {
             return;
         }
         let on = settings::experiments_in(&last.switches);
-        let next = settings::bisect_next(&on);
+        // The runs that crashed one after another, newest first: when they had experiments beyond
+        // the Recommended set but none in common, the build or the game is the likelier cause.
+        let streak: Vec<&[String]> =
+            self.runs.iter().rev().take_while(|r| !r.crash.is_empty()).take(4).map(|r| r.switches.as_slice()).collect();
+        let beyond = streak
+            .iter()
+            .any(|s| settings::experiments_in(s).iter().any(|e| !settings::BOOST.contains(&e.id)));
+        let unrelated = streak.len() >= 2 && beyond && settings::shared_beyond_recommended(&streak).is_empty();
+        let next = if unrelated { settings::BOOST.to_vec() } else { settings::bisect_next(&on) };
         let (crash, count) = (last.crash.clone(), on.len());
         let mut retry = false;
         let mut plain = false;
@@ -353,7 +361,14 @@ impl App {
             );
             let high: Vec<&str> = on.iter().filter(|e| e.risk == settings::Risk::High).map(|e| e.title).collect();
             ui.label(
-                RichText::new(if high.is_empty() {
+                RichText::new(if unrelated {
+                    format!(
+                        "The last {} runs crashed with experiments that have nothing in common beyond the Recommended \
+                         set, so an experiment is not the likely cause. Next: the Recommended set alone; if that \
+                         crashes too, send its log.",
+                        streak.len()
+                    )
+                } else if high.is_empty() {
                     format!("Next: the {} least risky of them, to find which one it was.", next.len())
                 } else {
                     format!("Next: everything but the high-risk ones ({}), the likeliest cause.", high.join(", "))
