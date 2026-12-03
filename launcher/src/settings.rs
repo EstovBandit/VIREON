@@ -412,16 +412,16 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; uavdefer.rs, list/thin.rs translate",
     },
     Experiment {
-        id: "gpu_resident",
-        title: "Keep GPU-only buffer writes on the card",
-        switches: &[("VICTORY_UNIFIED_BACK", "coherent,cpu-only,unknown"), ("VICTORY_UNIFIED_STATS", "1")],
+        id: "pool_small",
+        title: "Pack small textures tighter (frees video memory)",
+        switches: &[("VICTORY_POOL_SMALL", "1")],
         risk: Risk::High,
-        what: "What shaders write to memory the game gave GPU-only protection (skinned geometry and the like) \
-               stays on the card: no compare, fetch or copy back into game memory for it. The 2026-12-02 log \
-               had 381 compare passes and about 10 ms of copy-back a frame. Coherent and CPU memory keep the \
-               coherent path. If something the CPU reads goes stale (physics, culling, missing geometry), turn \
-               it off.",
-        source: "VIREON review 2026-12-03 section 4; shadow.rs unified_back",
+        what: "Textures of 64 KB or less are placed at 4 KB steps in the texture blocks instead of 64 KB steps. \
+               On an RTX 2060 (Series S) this alone took 10 fps to 12.5-13 and about 800 MB off the card. The \
+               2026-12-02 log had the card's memory at 8.5 of 9.0 GB, 43,000 textures made from their small \
+               levels for want of room, and 2 GB free inside the blocks. Off by default since 2026-11-28 because \
+               trees flashed in and out with it: watch the trees, and turn it off if they flash.",
+        source: "play.rs VICTORY_POOL_SMALL; pool.rs small_placement",
     },
     Experiment {
         id: "narrow_barriers",
@@ -493,9 +493,10 @@ impl Preset {
                               across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
                               runs, refresh helpers on the fast cores. None run in the game yet: compare with Recommended on the same drive, and drop the one \
                               that breaks the picture.",
-            Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + GPU-only buffer writes kept on \
-                                  the card. The two biggest GPU-side candidates, and the riskiest: try after Speed \
-                                  holds, and drop one at a time if the picture breaks.",
+            Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + small textures packed \
+                                  tighter (more video memory; trees flashed with it in November) + the GPU \
+                                  profile. The riskiest set: try after Speed holds, and drop one at a time if the \
+                                  picture breaks.",
             Preset::Profile => "Recommended + the GPU profile: which passes take the card's time, and how many full GPU \
                                 drains the game's barriers cost. For one measuring run; send the log.",
             Preset::Custom => "Pick experiments one by one below.",
@@ -533,7 +534,7 @@ impl Preset {
                 "exact_runs",
                 "fast_helpers",
                 "uav_defer",
-                "gpu_resident",
+                "pool_small",
                 "gpu_profile",
             ],
             Preset::Profile => &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub", "hang_exit", "gpu_profile"],
