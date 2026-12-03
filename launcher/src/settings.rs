@@ -412,6 +412,19 @@ pub const EXPERIMENTS: &[Experiment] = &[
         source: "VIREON; uavdefer.rs, list/thin.rs translate",
     },
     Experiment {
+        id: "sampler_variants",
+        title: "Shadow and hair sampler fix",
+        switches: &[("VICTORY_SAMPLER_VARIANTS", "1")],
+        risk: Risk::Medium,
+        what: "The console picks a comparison or a plain sampler by the instruction; the host has to guess it \
+               from the sampler's own setting, and a wrong guess shows as blocky or missing shadows and hair. \
+               With this, comparison reads (shadow maps, hair) get the comparison sampler and every other read \
+               the plain one. Checked on WARP in CI. The shaders are translated again the first time it is on: \
+               expect stutter until the cache fills. If the log says \"a sampler heap too large for comparison \
+               variants\", turn it off.",
+        source: "VIREON; sampler.rs, victory-shader emit/shader.rs sampler_variants",
+    },
+    Experiment {
         id: "pool_small",
         title: "Pack small textures tighter (frees video memory)",
         switches: &[("VICTORY_POOL_SMALL", "1")],
