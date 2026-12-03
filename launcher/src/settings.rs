@@ -473,8 +473,10 @@ pub enum Preset {
     Shipped,
     Steady,
     Nexus,
-    /// VIREON: the speed candidates from the 2026-12-02 gameplay log, untested in the game.
+    /// VIREON: the speed candidates from the 2026-12-02 gameplay log.
     Speed,
+    /// VIREON: Speed's best gameplay and NEXUS's best cutscenes, without Speed's texture-room cost.
+    SpeedNexus,
     /// VIREON: Speed and the two riskier GPU-side candidates.
     SpeedPlus,
     /// VIREON: the shipped settings with the GPU profile, for one measuring run.
@@ -483,13 +485,23 @@ pub enum Preset {
 }
 
 impl Preset {
-    pub const ALL: [Preset; 7] = [Preset::Shipped, Preset::Steady, Preset::Nexus, Preset::Speed, Preset::SpeedPlus, Preset::Profile, Preset::Custom];
+    pub const ALL: [Preset; 8] = [
+        Preset::Shipped,
+        Preset::Steady,
+        Preset::Nexus,
+        Preset::Speed,
+        Preset::SpeedNexus,
+        Preset::SpeedPlus,
+        Preset::Profile,
+        Preset::Custom,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Preset::Shipped => "Shipped",
             Preset::Steady => "Steady",
             Preset::Nexus => "NEXUS",
-            Preset::Speed => "Speed (untested)",
+            Preset::Speed => "Speed",
+            Preset::SpeedNexus => "Speed + NEXUS (untested)",
             Preset::SpeedPlus => "Speed+ (risky)",
             Preset::Profile => "GPU profile",
             Preset::Custom => "Custom",
@@ -504,12 +516,16 @@ impl Preset {
                               of the ones known to break textures.",
             Preset::Speed => "Recommended + the speed candidates the 2026-12-02 log points at: the biggest buffer copy split \
                               across threads, more buffer copies in video memory, narrow GPU barriers, exact refresh \
-                              runs, refresh helpers on the fast cores. None run in the game yet: compare with Recommended on the same drive, and drop the one \
-                              that breaks the picture.",
+                              runs, refresh helpers on the fast cores. 2026-12-03: the best gameplay so far (25-28 fps), \
+                              but textures glitched as new things loaded: video memory was full and new textures \
+                              waited, the cost the bigger buffer allowance warns of.",
+            Preset::SpeedNexus => "Speed's gameplay set and NEXUS's cutscene set together (2026-12-03: Speed 25-28 fps \
+                                   in gameplay, NEXUS 38-43 in cutscenes), without Speed's bigger buffer allowance, \
+                                   which left new textures waiting for video memory. Try this one next.",
             Preset::SpeedPlus => "Speed + GPU drains left out where provably needless + small textures packed \
-                                  tighter (more video memory; trees flashed with it in November) + the GPU \
-                                  profile. The riskiest set: try after Speed holds, and drop one at a time if the \
-                                  picture breaks.",
+                                  tighter (more video memory; trees flashed with it in November). The riskiest \
+                                  set: 18-20 fps in gameplay on 2026-12-03, with the GPU profile's timing then in \
+                                  it too; now without it, so its two own entries are measured alone.",
             Preset::Profile => "Recommended + the GPU profile: which passes take the card's time, and how many full GPU \
                                 drains the game's barriers cost. For one measuring run; send the log.",
             Preset::Custom => "Pick experiments one by one below.",
@@ -521,8 +537,8 @@ impl Preset {
             Preset::Shipped | Preset::Custom => &[],
             Preset::Steady => &["pipeline_wait", "cache_refusals"],
             Preset::Nexus => &["sub_pieces", "pipeline_wait", "cache_refusals", "value_wait_narrow", "staging_idle", "settle_unlocked"],
-            // (Speed, Speed+ and the profile build on the Recommended set, `BOOST`: on 2026-12-03
-            // they replaced it, and their runs lost the narrow value waits and the hang exit.)
+            // (Speed, Speed + NEXUS, Speed+ and the profile build on the Recommended set, `BOOST`: on
+            // 2026-12-03 they replaced it, and their runs lost the narrow value waits and the hang exit.)
             Preset::Speed => &[
                 "value_wait_narrow",
                 "pipeline_wait",
@@ -534,6 +550,22 @@ impl Preset {
                 "narrow_barriers",
                 "exact_runs",
                 "fast_helpers",
+            ],
+            // Speed without `card_buffers_more` (its runs had new textures wait for video memory as
+            // things loaded), with NEXUS's own entries.
+            Preset::SpeedNexus => &[
+                "value_wait_narrow",
+                "pipeline_wait",
+                "cache_refusals",
+                "chroma_scrub",
+                "hang_exit",
+                "nested_split",
+                "narrow_barriers",
+                "exact_runs",
+                "fast_helpers",
+                "sub_pieces",
+                "staging_idle",
+                "settle_unlocked",
             ],
             Preset::SpeedPlus => &[
                 "value_wait_narrow",
@@ -548,7 +580,6 @@ impl Preset {
                 "fast_helpers",
                 "uav_defer",
                 "pool_small",
-                "gpu_profile",
             ],
             Preset::Profile => &["value_wait_narrow", "pipeline_wait", "cache_refusals", "chroma_scrub", "hang_exit", "gpu_profile"],
         }
@@ -1059,11 +1090,11 @@ mod tests {
         assert!(third.iter().all(|id| EXPERIMENTS.iter().any(|e| e.id == *id && e.risk == Risk::Low)));
     }
 
-    /// Speed, Speed+ and the profile add to the Recommended set; they do not take it away
-    /// (2026-12-03: their runs lost the narrow value waits and the hang exit).
+    /// Speed, Speed + NEXUS, Speed+ and the profile add to the Recommended set; they do not take
+    /// it away (2026-12-03: their runs lost the narrow value waits and the hang exit).
     #[test]
     fn the_speed_presets_keep_the_recommended_set() {
-        for p in [Preset::Speed, Preset::SpeedPlus, Preset::Profile] {
+        for p in [Preset::Speed, Preset::SpeedNexus, Preset::SpeedPlus, Preset::Profile] {
             for id in BOOST {
                 assert!(p.experiments().contains(id), "{p:?} lacks {id}");
             }
@@ -1092,6 +1123,26 @@ mod tests {
         let both = shared_beyond_recommended(&[&speed, &plus]);
         assert!(both.contains(&"narrow_barriers") && !both.contains(&"uav_defer"), "{both:?}");
         assert!(shared_beyond_recommended(&[]).is_empty());
+    }
+
+    /// Speed + NEXUS is Speed less its bigger buffer allowance (new textures waited for video
+    /// memory in Speed's run), plus NEXUS's own entries; the speed presets time nothing.
+    #[test]
+    fn speed_nexus_is_speed_without_the_buffer_allowance_and_with_nexus() {
+        let both = Preset::SpeedNexus.experiments();
+        assert!(!both.contains(&"card_buffers_more"));
+        for id in Preset::Speed.experiments().iter().filter(|id| **id != "card_buffers_more") {
+            assert!(both.contains(id), "lacks Speed's {id}");
+        }
+        for id in Preset::Nexus.experiments() {
+            assert!(both.contains(id), "lacks NEXUS's {id}");
+        }
+        for p in [Preset::Speed, Preset::SpeedNexus, Preset::SpeedPlus] {
+            for id in p.experiments() {
+                let e = EXPERIMENTS.iter().find(|e| e.id == *id).expect("known");
+                assert!(e.risk != Risk::Diagnostic, "{p:?} times the card with {id}");
+            }
+        }
     }
 
     #[test]
